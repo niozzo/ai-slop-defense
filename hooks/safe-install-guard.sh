@@ -35,11 +35,11 @@
 # Privacy: registry/OSV lookups are read-only. Never prints package internals,
 # lockfiles, tokens, or env values.
 #
-# History: safe-install-guard.sh.regex-version is the previous all-regex
-# implementation, kept for reference. An adversarial review (56 agents) showed
-# anywhere-in-the-string matching was simultaneously too weak (`(cd api && npm ci)`,
-# `bash -c "npm ci"` slipped past) and too strong (`npm test -- -t "npm install
-# guard"`, `which yarn` blocked). Both are fixed by parsing.
+# History (see git log): this replaced an all-regex implementation. An adversarial
+# review showed anywhere-in-the-string matching was simultaneously too weak
+# (`(cd api && npm ci)`, `bash -c "npm ci"` slipped past) and too strong
+# (`npm test -- -t "npm install guard"`, `which yarn` blocked). Both are fixed by
+# parsing, because both had the same cause: position was never considered.
 
 set -u
 umask 077  # any log this hook writes lands 0600
@@ -48,8 +48,19 @@ MIN_AGE_DAYS="${SAFE_INSTALL_MIN_AGE_DAYS:-7}"
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 LOG="$HOME/.claude/hooks/safe-install-guard.log"
 CHECKER="$SELF_DIR/safe-install-check.js"
-NODE_BIN="/Users/nickiozzo/.nvm/versions/node/v25.2.1/bin/node"
-[ -x "$NODE_BIN" ] || NODE_BIN="$(command -v node 2>/dev/null || echo node)"
+# Resolve node portably. Override with SAFE_INSTALL_NODE_BIN if node lives somewhere
+# unusual. nvm installs are often missing from a non-interactive PATH, so fall back to
+# the newest one under ~/.nvm before giving up and hoping `node` resolves.
+NODE_BIN="${SAFE_INSTALL_NODE_BIN:-}"
+if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
+  NODE_BIN="$(command -v node 2>/dev/null || true)"
+fi
+if [ -z "$NODE_BIN" ] && [ -d "$HOME/.nvm/versions/node" ]; then
+  for candidate in $(ls -1d "$HOME"/.nvm/versions/node/*/bin/node 2>/dev/null | sort -V); do
+    [ -x "$candidate" ] && NODE_BIN="$candidate"
+  done
+fi
+[ -n "$NODE_BIN" ] || NODE_BIN=node
 
 input="$(cat 2>/dev/null || true)"
 cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // .command // empty' 2>/dev/null || echo '')"
