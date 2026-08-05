@@ -173,9 +173,9 @@ lines in `docs/COMPUTER-LEVEL-INSTALL.md`.
 Verify all of this rather than trusting it:
 - Run `check-managed-parity.sh`, which does the three-way diff — but read it first and
   judge whether it proves what it claims.
-- Confirm the repo has no uncommitted changes. An uncommitted source of truth is not a
-  source of truth, and it means anyone installing from the remote gets something
-  different from what is running here.
+- Confirm the repo has no uncommitted changes **and is not sitting ahead of its remote**.
+  An uncommitted or unpushed source of truth is not a source of truth: it means anyone
+  installing from the remote gets something different from what is running here.
 - Go further than the parity script: point `GUARD` at the **managed** guard and run the
   full networked suite, the multi-line suite, and your own bypass probes against *that*
   copy. The managed layer's whole purpose is to hold when everything in `~/.claude` is
