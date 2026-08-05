@@ -88,7 +88,18 @@ cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // .command // empty' 2
 # substrings. Both are supersets for anything in command position, which is all the
 # checker acts on -- but the boundaries stop `at` matching "data" and `sh` matching
 # every path ending .sh, which would leave the fast path skipping nothing at all.
-if ! printf '%s' "$cmd" | grep -qiE 'alias|aria2c|axel|bash|batch|brew|builtin|bunx|caffeinate|cargo|chronic|chrt|colima|command|conda|corepack|curl|dash|deno|doas|docker|eval|exec|expect|fetch|find|fish|flock|function|gmake|http|httpie|https|ionice|make|mamba|micromamba|nice|node|nodejs|nohup|osascript|parallel|perl|pip3|pipenv|pipx|pnpm|pnpx|podman|poetry|proxychains|proxychains4|python|python2|python3|ruby|runuser|screen|script|setsid|source|stdbuf|sudo|systemd-run|taskset|tcsh|time|timeout|tmux|trap|unbuffer|watch|wget|xargs|yarn|(^|[^a-z0-9_-])(ash|at|bun|csh|gem|gh|go|ksh|npm|npx|nvm|php|pip|sfw|sh|ssh|su|uv|uvx|zsh)([^a-z0-9_-]|$)'; then
+#
+# ANSI-C quoting is checked SEPARATELY, before the vocabulary grep. `$'\x6e\x70\x6d'`
+# expands to `npm`, and the checker really does decode it (decodeAnsiC, plus an [RT4]
+# regression case) -- but the grep above sees only plaintext, so it skipped the parser
+# and the decoder never ran. Same "parser correct, never invoked" shape as the two
+# vocabulary gaps, reached by encoding instead of by a missing word. It lives in a
+# `case` rather than in the generated pattern because a literal apostrophe cannot appear
+# inside that single-quoted ERE without breaking the shell quoting. The sequence is rare
+# in ordinary commands, so the cost is a node start almost nobody pays. [RT5]
+ansi_c=0
+case "$cmd" in *"\$'"*) ansi_c=1 ;; esac
+if [ "$ansi_c" -eq 0 ] && ! printf '%s' "$cmd" | grep -qiE 'alias|aria2c|axel|bash|batch|brew|builtin|bunx|caffeinate|cargo|chronic|chrt|colima|command|conda|corepack|curl|dash|deno|doas|docker|eval|exec|expect|fetch|find|fish|flock|function|gmake|http|httpie|https|ionice|make|mamba|micromamba|nice|node|nodejs|nohup|osascript|parallel|perl|pip3|pipenv|pipx|pnpm|pnpx|podman|poetry|proxychains|proxychains4|python|python2|python3|ruby|runuser|screen|script|setsid|source|stdbuf|sudo|systemd-run|taskset|tcsh|time|timeout|tmux|trap|unbuffer|watch|wget|xargs|yarn|(^|[^a-z0-9_-])(ash|at|bun|csh|gem|gh|go|ksh|npm|npx|nvm|php|pip|sfw|sh|ssh|su|uv|uvx|zsh)([^a-z0-9_-]|$)'; then
   exit 0
 fi
 

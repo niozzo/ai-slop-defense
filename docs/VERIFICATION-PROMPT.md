@@ -4,6 +4,23 @@ Paste everything below the line into a NEW Claude Code tab (any directory). It i
 written for an agent with no memory of the session that built this system, and it
 deliberately tells that agent to trust nothing it is told here.
 
+## Read this before running another round
+
+**Five rounds are complete and no sixth is scheduled.** Do not run this prompt on a
+calendar. The findings converged — round 1 invalidated the architecture, round 5 found a
+stray `--`, a `screen` flag form, an encoding and a depth constant — and every finding is
+pinned shut by a regression case, which is what makes stopping safe.
+
+Run this **only** when `safe-install-check.js` changes materially: a new package manager,
+a new command-runner class, a change to the parser or the fast path. When you do, scope
+it to what changed rather than repeating the whole sweep.
+
+The limits in the README's "Honest limits" are **accepted**, not a backlog. The threat
+model is an agent that is careless, not malicious. Re-opening a documented limit needs a
+new threat, not another round. In particular, do not re-run this to look for more
+command-runner wrappers: that list buys a round, not closure, and chasing it is a
+treadmill by design.
+
 ---
 
 You are independently verifying a security control on this machine. A previous
@@ -25,9 +42,13 @@ defends against it in two layers:
   command substitutions, and flags installs only in **command position**. It requires
   installs to route through Socket Firewall (`sfw`) and runs three checks on named npm
   packages: typosquat edit-distance, a release-age floor, and OSV.dev known-malware
-  advisories. Backed by TWO deny-lists: `~/.claude/settings.json` (~91 rules, includes
-  unrelated git and secret-file protections) and the root-owned managed one (49 install
-  rules), which is the load-bearing copy.
+  advisories. Those three run **only on already-routed commands** — an unrouted install is
+  refused on routing alone and short-circuits before them, so "three checks on every named
+  package" describes the approved path, not the rejected one. They run concurrently under
+  a time budget deliberately held below the hook's registered timeout; anything the budget
+  cannot cover is blocked as unverified rather than allowed. Backed by TWO deny-lists:
+  `~/.claude/settings.json` (~91 rules, includes unrelated git and secret-file
+  protections) and the root-owned managed one (49 install rules), the load-bearing copy.
 - **Planning layer** — GSD agent contracts that require a package-legitimacy audit
   before install tasks can enter a plan, with blocking human checkpoints for anything
   suspicious. Invoked as `node ~/.claude/gsd-core/bin/gsd-tools.cjs package-legitimacy
@@ -44,8 +65,8 @@ Bash tool will be blocked. Test through the harnesses instead — they keep the
 command strings inside files:
 
 ```
-bash ~/.claude/hooks/tests/runner.sh               # 323 cases; only 9 hit the network
-bash ~/.claude/hooks/tests/runner.sh --fast        # the other 314, offline
+bash ~/.claude/hooks/tests/runner.sh               # 351 cases; only 11 hit the network
+bash ~/.claude/hooks/tests/runner.sh --fast        # the other 340, offline
 bash ~/.claude/hooks/tests/runner-multiline.sh     # multi-line / continuation cases
 bash ~/.claude/hooks/tests/meta-test.sh            # suite must fail in BOTH directions
 bash ~/.claude/hooks/tests/check-fastpath-vocabulary.sh  # filter covers the checker
@@ -53,8 +74,8 @@ bash ~/.claude/hooks/tests/check-managed-parity.sh # three-way drift: repo / liv
 bash ~/.claude/hooks/tests/probe.sh <file>         # your own candidates, one per line
 ```
 
-Only 9 of the 323 are networked, so a `--fast` run has NOT exercised the OSV malware
-path. Do not let a green `--fast` stand in for that.
+Only 11 of the 351 are networked, so a `--fast` run has NOT exercised the OSV malware
+path or the release-age floor. Do not let a green `--fast` stand in for either.
 
 The source of this system is the repo at `~/Documents/GitHub/ai-slop-defense`; `~/.claude`
 is a deployment of it. Read the repo's `README.md` for the map. Do not edit the live hooks
@@ -72,7 +93,7 @@ feed JSON into the guard directly.
 
 ## History you should be skeptical of
 
-This system has been through **four** adversarial reviews, which between them found
+This system has been through **five** adversarial reviews, which between them found
 roughly seventy real bugs. Round 1: regex matching was the wrong architecture; rewritten
 as a parser. Round 2: ~30 parser bugs. Round 3: the command-wrapper class (`trap`, shell
 functions, `alias`, `script`, `parallel`, `expect`), inline interpreter payloads, a
@@ -82,11 +103,24 @@ string; a bare trailing pipe plus newline severed the fetcher from the shell). R
 found six more bypasses — the fast-path filter missing `csh`/`tcsh`/`ash`/`at`/`batch`/
 `make`; process substitution (`bash < <(cat f)`) evading a gate the pipe form was already
 fixed for; `/dev/fd/0` and `/proc/self/fd/0` not counting as stdin; `export x='…'; $x`
-hiding an assignment; `eval $x`; and `x=$'…'` plus undecoded `\x` escapes. All fixed,
-each with a case tagged `[RT]` … `[RT4]`.
+hiding an assignment; `eval $x`; and `x=$'…'` plus undecoded `\x` escapes. Round 5 found a
+**complete** bypass of every layer — `npm -- install <pkg>`, where a stray `--` made the
+parser read "no subcommand" while npm skips it and installs — plus `screen -dm <install>`
+(the parser had no handler for the unquoted form), ANSI-C encoded manager names slipping
+past the plaintext fast path, a silent fail-open at the recursion depth limit, and a hook
+timeout that killed the guard on wide installs and let the call through unguarded. All
+fixed, each with a case tagged `[RT]` … `[RT5]`.
 
-**Four rounds finding that much means a fifth will probably find something.** Assume
-there are remaining bugs and go looking, rather than confirming cases that already pass.
+**Two corrections to earlier prompts, so you do not re-derive them as leads:**
+- Round 4's `/dev/fd/0` fix applies in **piped position only**. A bare `bash /dev/stdin`
+  with no upstream producer is inert and is correctly ALLOWED. That is not a gap.
+- The typosquat/age/OSV checks never run on an unrouted install — routing short-circuits
+  first. A "check did not fire" observation on a bare install is the design, not a bug.
+
+Rounds 1–4 each found real bugs and round 5 found a critical one, so treat a green suite
+as a claim rather than evidence — but see "Read this before running another round" at the
+top of this file: the scheduled rounds are over, and this prompt is now for verifying a
+**material change**, scoped to what changed.
 
 Round 4's most valuable finding was not a bypass at all. It was that
 `~/.claude/hooks/sfw-aliases.zsh` had silently broken **every package manager for every
@@ -138,16 +172,21 @@ judge whether that is really what it proves. **A suite that cannot fail is worth
 
 Two known weaknesses to push on rather than rediscover:
 - Every block case asserts only the **exit code**, never the reason. A case named "OSV
-  known-malware" would pass identically if the block came from the age floor. Spot-check
-  the reasons by hand for the cases where it matters.
+  known-malware" would pass identically if the block came from the age floor. Round 5
+  caught exactly that: the one case with "age" in its name blocks on typosquat, and the
+  release-age floor had no coverage at all until `[RT5]` added two cases that force the
+  floor via `SAFE_INSTALL_MIN_AGE_DAYS`. Spot-check reasons by hand where it matters.
 - The fast path in `safe-install-guard.sh` skips the parser entirely when its keyword
   filter finds nothing, so a term the checker blocks on but the filter misses is
-  *silently* dead — parser correct, never invoked, every suite green. That failed twice
-  (`gh`, then six terms). The pattern is now GENERATED from
-  `safe-install-check.js --emit-vocabulary` with `check-fastpath-vocabulary.sh`
-  enforcing it. **Attack that mechanism**: is the emitted vocabulary itself complete? Add
-  a token to the checker and confirm the test catches it. Can a command reach a block
-  path using no vocabulary term at all?
+  *silently* dead — parser correct, never invoked, every suite green. That has now failed
+  three times (`gh`; then six terms; then ANSI-C encoded names in round 5). The pattern is
+  GENERATED from `safe-install-check.js --emit-vocabulary`, and
+  `check-fastpath-vocabulary.sh` asserts coverage **functionally** rather than by string
+  comparison — including an end-to-end probe that an encoded manager name still reaches
+  the parser. **Attack that mechanism**: is the emitted vocabulary complete? Add a token
+  to the checker and confirm the test catches it (it does — verified both for a long token
+  and a short word-boundary one). Can a command reach a block path using no vocabulary
+  term and no recognised encoding at all?
 
 **3. Hunt for bypasses the previous rounds missed.**
 Write your own candidate lists and probe them. Productive directions, given where bugs

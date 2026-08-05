@@ -15,6 +15,14 @@
 # guarding against a guard so aggressive it gets switched off — had any teeth at all.
 set -u
 
+# Resolve runner.sh NEXT TO THIS FILE rather than at a hardcoded ~/.claude path. Pinned
+# to the deployed copy, a repo-side meta-test silently exercised the DEPLOYED runner --
+# so it could report OK about code that was not the code under test, which is the same
+# "green run says nothing about the copy you care about" trap check-managed-parity.sh
+# exists to catch. Override with RUNNER= to point it somewhere else deliberately.
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+RUNNER="${RUNNER:-$SELF_DIR/runner.sh}"
+
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 rc=0
@@ -24,7 +32,7 @@ run_against() {  # $1 label  $2 exit-code the fake guard returns  $3 which cases
   printf '#!/usr/bin/env bash\nexit %s\n' "$code" > "$fake"
   chmod +x "$fake"
   out="$TMP/out-$code.txt"
-  GUARD="$fake" bash "$HOME/.claude/hooks/tests/runner.sh" --fast > "$out" 2>&1
+  GUARD="$fake" bash "$RUNNER" --fast > "$out" 2>&1
   frc=$?
   summary="$(sed -n '/passed,/p' "$out")"
   echo "$label: $summary (exit $frc)"

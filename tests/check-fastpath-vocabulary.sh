@@ -7,12 +7,24 @@
 # WHY THIS EXISTS
 # The guard skips the parser entirely when its keyword pre-filter finds nothing. If a
 # term the checker can block on is missing from that filter, the check is silently dead:
-# the parser is correct, it just never runs. This has now happened twice —  `gh` (round 3,
-# `gh api … | bash` sailed through) and csh/tcsh/ash/at/batch/make (round 4). Both times
-# every suite stayed green, because the suites exercise the parser, not the filter.
+# the parser is correct, it just never runs. This has now happened three times — `gh`
+# (round 3, `gh api … | bash` sailed through), csh/tcsh/ash/at/batch/make (round 4), and
+# ANSI-C encoded manager names (round 5, `$'\x6e\x70\x6d' install …`). Every time, every
+# suite stayed green, because the suites exercise the parser, not the filter.
 #
 # So the pattern is GENERATED from `safe-install-check.js --emit-vocabulary` rather than
-# hand-maintained, and this script fails if the guard drifts from it.
+# hand-maintained, and this script checks the guard against it.
+#
+# WHAT THIS SCRIPT ACTUALLY ASSERTS — read this before trusting it
+# It does NOT string-compare the live pattern against the generated one. That would fail
+# on cosmetic reordering while still passing a pattern that misses a real token, which is
+# backwards. Instead it asserts the two properties that matter, FUNCTIONALLY:
+#   1. every vocabulary token, placed in a realistic context, survives the live filter;
+#   2. the filter still SKIPS ordinary commands, or it is not a fast path at all;
+#   3. an ANSI-C encoded manager name reaches the parser, because the checker decodes
+#      those and a plaintext filter cannot see through the decoder.
+# (3) is end-to-end through the real guard rather than an inspection of how the guard
+# spells the check, so it keeps holding if that implementation changes.
 #
 # Short tokens (<=3 chars) get a word-boundary match; longer ones a plain substring.
 # Both are supersets for anything in command position, which is the only thing the
@@ -46,17 +58,21 @@ short="${short#|}"; long="${long#|}"
 EXPECTED="${long}|(^|[^a-z0-9_-])(${short})([^a-z0-9_-]|\$)"
 
 if [ "${1:-}" = "--print" ]; then
-  printf "if ! printf '%%s' \"\$cmd\" | grep -qiE '%s'; then\n  exit 0\nfi\n" "$EXPECTED"
+  printf 'ansi_c=0\n'
+  printf 'case "$cmd" in *"\\$'"'"'"*) ansi_c=1 ;; esac\n'
+  printf "if [ \"\$ansi_c\" -eq 0 ] && ! printf '%%s' \"\$cmd\" | grep -qiE '%s'; then\n  exit 0\nfi\n" "$EXPECTED"
   exit 0
 fi
 
-# Pull the live pattern out of the guard.
-actual="$(sed -n "s/^if ! printf '%s' \"\\\$cmd\" | grep -qiE '\(.*\)'; then\$/\1/p" "$GUARD" | head -1)"
+# Pull the live pattern out of the guard. Matched on the `grep -qiE` fragment rather than
+# on the whole line, so adding a condition to that `if` (as round 5 did) cannot silently
+# turn this test into a no-op that reports "could not locate".
+actual="$(sed -n "s/^.*grep -qiE '\(.*\)'; then\$/\1/p" "$GUARD" | head -1)"
 if [ -z "$actual" ]; then
   echo "FAIL  could not locate the fast-path grep line in $GUARD"; exit 1
 fi
 
-# Functional check: every vocabulary token, in a realistic context, must survive the filter.
+# 1. Functional check: every vocabulary token, in a realistic context, survives the filter.
 fail=0; n=0
 while IFS= read -r t; do
   [ -z "$t" ] && continue
@@ -70,16 +86,31 @@ done <<EOF
 $vocab
 EOF
 
-# Sanity: the filter must still SKIP something, or it is not a fast path at all.
+# 2. Sanity: the filter must still SKIP something, or it is not a fast path at all.
 skipped=0
 for probe in "git status" "ls -la" "pwd" "git log --oneline" "cd /tmp"; do
   printf '%s' "$probe" | grep -qiE "$actual" || skipped=$((skipped+1))
 done
 
+# 3. Encoding coverage, end-to-end. The filter reads plaintext; the checker decodes
+# ANSI-C quoting ($'\x6e\x70\x6d' -> npm) and has a regression case proving it blocks.
+# A filter blind to the encoding starves a check that works — round 5's finding C.
+enc=0; enc_n=0
+for probe in "\$'\x6e\x70\x6d' install left-pad" "\$'\x70\x69\x70' install requests"; do
+  enc_n=$((enc_n+1))
+  jq -n --arg c "$probe" '{tool_input:{command:$c}}' | bash "$GUARD" >/dev/null 2>&1
+  if [ $? -ne 2 ]; then
+    echo "FAIL  an ANSI-C encoded manager name survived the fast path: $probe"
+    echo "      the checker decodes this; the pre-filter must hand it over rather than skipping."
+    enc=1
+  fi
+done
+
 echo
 echo "checked $n vocabulary tokens against the live fast path"
 echo "fast path still skips $skipped/5 ordinary commands"
-if [ "$fail" -eq 0 ] && [ "$skipped" -gt 0 ]; then
+echo "encoded-manager probes reaching the parser: $((enc_n - enc*enc_n))/$enc_n"
+if [ "$fail" -eq 0 ] && [ "$skipped" -gt 0 ] && [ "$enc" -eq 0 ]; then
   echo "FASTPATH OK"
   exit 0
 fi
