@@ -73,23 +73,22 @@ cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // .command // empty' 2
 # it must never be narrower than the checker's vocabulary. Substring matching (not
 # word-boundary) keeps it safe -- "google" matches on "go" and merely costs a node
 # start. When adding a manager to safe-install-check.js, add it here too.
-# INVARIANT: this pattern must be a SUPERSET of every vocabulary the checker can block
-# on. A term present in safe-install-check.js but missing here is silently unguarded --
-# that already happened once with `gh` (`gh api … | bash` sailed through until the
-# regression suite caught it), so treat this list as part of the checker, not as tuning.
+# DO NOT HAND-EDIT THIS PATTERN. It is GENERATED from the checker's own vocabulary:
+#   bash ~/.claude/hooks/tests/check-fastpath-vocabulary.sh --print
+# and tests/check-fastpath-vocabulary.sh fails if the two drift apart.
 #
-# Three block sources, three vocabularies:
-#   1. package managers      -- the manager name is always present in the command.
-#   2. fetchers              -- curl/wget/gh/aria2c/axel for the remote-code check.
-#   3. interpreters          -- needed for inline-code payloads (`node -e`, `python3 -c`)
-#      and pipe-into-shell (`echo … | bash`), where no manager token need appear.
-# Shell-native carriers (function bodies, alias values, trap handlers, `$var` commands)
-# need no term of their own: the command they carry always contains a manager name,
-# which rule 1 already matches.
-# Bare `sh` needs a boundary match rather than a bare substring, or it would fire on
-# every word containing "sh" and the fast path would never skip anything. Without it,
-# `base64 -d f | sh` and `nc host | sh` exited here before the parser ever ran.
-if ! printf '%s' "$cmd" | grep -qiE 'npm|pnpm|yarn|npx|pnpx|bun|pip|uv|cargo|poetry|gem|go|conda|mamba|deno|curl|wget|sfw|aria2c|axel|fetch|http|gh|corepack|eval|source|ssh|find|xargs|timeout|su|brew|docker|python|node|ruby|perl|php|osascript|awk|bash|zsh|ksh|dash|fish|nvm|expect|parallel|trap|alias|(^|[^a-z0-9_])sh([^a-z0-9_]|$)'; then
+# INVARIANT: this must be a SUPERSET of every token safe-install-check.js can block on.
+# A term present in the checker but missing here is SILENTLY unguarded -- the parser is
+# correct, it just never runs, and every test suite stays green because the suites
+# exercise the parser rather than this filter. That has now happened twice: `gh` in round
+# 3 (`gh api … | bash` sailed through) and csh/tcsh/ash/at/batch/make in round 4. Hence
+# generation plus a test, rather than a list someone remembers to update.
+#
+# Tokens of 3 characters or fewer get a word-boundary match; longer ones are plain
+# substrings. Both are supersets for anything in command position, which is all the
+# checker acts on -- but the boundaries stop `at` matching "data" and `sh` matching
+# every path ending .sh, which would leave the fast path skipping nothing at all.
+if ! printf '%s' "$cmd" | grep -qiE 'alias|aria2c|axel|bash|batch|brew|builtin|bunx|caffeinate|cargo|chronic|chrt|colima|command|conda|corepack|curl|dash|deno|doas|docker|eval|exec|expect|fetch|find|fish|flock|function|gmake|http|httpie|https|ionice|make|mamba|micromamba|nice|node|nodejs|nohup|osascript|parallel|perl|pip3|pipenv|pipx|pnpm|pnpx|podman|poetry|proxychains|proxychains4|python|python2|python3|ruby|runuser|screen|script|setsid|source|stdbuf|sudo|systemd-run|taskset|tcsh|time|timeout|tmux|trap|unbuffer|watch|wget|xargs|yarn|(^|[^a-z0-9_-])(ash|at|bun|csh|gem|gh|go|ksh|npm|npx|nvm|php|pip|sfw|sh|ssh|su|uv|uvx|zsh)([^a-z0-9_-]|$)'; then
   exit 0
 fi
 

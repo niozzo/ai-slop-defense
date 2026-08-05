@@ -21,7 +21,7 @@ MH="$MANAGED/hooks"
 USER_H="$HOME/.claude/hooks"
 REPO="${SLOP_DEFENSE_REPO:-$HOME/Documents/GitHub/ai-slop-defense}"
 FILES="safe-install-guard.sh safe-install-check.js safe-install-popular-packages.json safe-install-typosquat-allow.json"
-TEST_FILES="runner.sh runner-multiline.sh meta-test.sh probe.sh check-managed-parity.sh cases-multiline.txt"
+TEST_FILES="runner.sh runner-multiline.sh meta-test.sh probe.sh check-managed-parity.sh check-fastpath-vocabulary.sh cases-multiline.txt"
 rc=0
 
 echo "=== 1. repo (source of truth) vs live user config ==="
@@ -36,8 +36,25 @@ if [ -d "$REPO/hooks" ]; then
     elif diff -q "$REPO/tests/$f" "$USER_H/tests/$f" >/dev/null 2>&1; then echo "OK    tests/$f"
     else echo "DRIFT tests/$f — repo and ~/.claude disagree"; rc=1; fi
   done
+  # Uncommitted OR unpushed both mean the same thing: what anyone else installs from the
+  # remote is not what is running here. Both are FAILURES, not notes — an earlier version
+  # printed the uncommitted case as a passing NOTE and never checked the remote at all,
+  # which is how a commit literally titled "check the repo is pushed, not just committed"
+  # ended up sitting unpushed.
   if [ -n "$(git -C "$REPO" status --porcelain 2>/dev/null)" ]; then
-    echo "NOTE  repo has uncommitted changes — the source of truth is not committed yet"
+    echo "FAIL  repo has uncommitted changes — the source of truth is not committed"; rc=1
+  else
+    echo "OK    repo is committed"
+  fi
+  git -C "$REPO" fetch --quiet 2>/dev/null || true
+  ahead="$(git -C "$REPO" rev-list --count '@{u}..HEAD' 2>/dev/null || echo 0)"
+  behind="$(git -C "$REPO" rev-list --count 'HEAD..@{u}' 2>/dev/null || echo 0)"
+  if [ "${ahead:-0}" -gt 0 ]; then
+    echo "FAIL  repo is $ahead commit(s) AHEAD of its remote — unpushed source of truth"; rc=1
+  elif [ "${behind:-0}" -gt 0 ]; then
+    echo "FAIL  repo is $behind commit(s) BEHIND its remote — local is stale"; rc=1
+  else
+    echo "OK    repo is in sync with its remote"
   fi
 else
   echo "SKIP  repo not found at $REPO (set SLOP_DEFENSE_REPO to point at it)"
@@ -79,9 +96,21 @@ else
 fi
 
 echo
-echo "=== 5. the managed copy must pass the suite BY ITSELF ==="
-GUARD="$MH/safe-install-guard.sh" bash "$HOME/.claude/hooks/tests/runner.sh" --fast 2>&1 | sed -n '/^FAIL/p; /passed,/p'
-GUARD="$MH/safe-install-guard.sh" bash "$HOME/.claude/hooks/tests/runner.sh" --fast >/dev/null 2>&1 || rc=1
+echo "=== 5. the managed copy must pass EVERY suite BY ITSELF ==="
+# The FULL networked suite and the multi-line suite, not just --fast. Running only
+# --fast against managed left the 9 networked cases and all 10 multi-line shapes
+# untested there — on the one copy that has to hold when ~/.claude is gone.
+GUARD="$MH/safe-install-guard.sh" bash "$HOME/.claude/hooks/tests/runner.sh" 2>&1 | sed -n '/^FAIL/p; /passed,/p'
+GUARD="$MH/safe-install-guard.sh" bash "$HOME/.claude/hooks/tests/runner.sh" >/dev/null 2>&1 || rc=1
+GUARD="$MH/safe-install-guard.sh" bash "$HOME/.claude/hooks/tests/runner-multiline.sh" 2>&1 | sed -n '/^FAIL/p; /passed,/p'
+GUARD="$MH/safe-install-guard.sh" bash "$HOME/.claude/hooks/tests/runner-multiline.sh" >/dev/null 2>&1 || rc=1
+
+echo
+echo "=== 6. the managed guard's fast path must cover the managed checker ==="
+CHECKER="$MH/safe-install-check.js" GUARD="$MH/safe-install-guard.sh" \
+  bash "$HOME/.claude/hooks/tests/check-fastpath-vocabulary.sh" 2>&1 | sed -n '/FASTPATH/p; /^FAIL/p'
+CHECKER="$MH/safe-install-check.js" GUARD="$MH/safe-install-guard.sh" \
+  bash "$HOME/.claude/hooks/tests/check-fastpath-vocabulary.sh" >/dev/null 2>&1 || rc=1
 
 echo
 if [ "$rc" -eq 0 ]; then

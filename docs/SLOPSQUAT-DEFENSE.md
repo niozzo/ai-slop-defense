@@ -29,8 +29,12 @@ told no.
 
 ## The shape of the defense
 
-Two layers, at two different moments. They are independent — either can catch a bad
-package on its own.
+Two layers, at two different moments. They are **complementary rather than independently
+sufficient**, and the difference matters: the planning layer has no malware feed, so
+`flatmap-stream` (a real compromised package) scores only `SUS` there on low downloads.
+That still forces a human checkpoint, so the practical outcome holds — but only the
+runtime layer actually recognises known malware, and only the planning layer catches a
+hallucinated name before anyone tries to install it.
 
 **Planning layer — before an install is ever proposed.** GSD's research and planning
 agents must run a package-legitimacy check and record the verdict in `RESEARCH.md`
@@ -81,7 +85,8 @@ policy** — the backstops that keep the layers from being switched off.
 | `~/.claude/hooks/safe-install-popular-packages.json` | ~380 popular npm names used as the typosquat reference set. |
 | `~/.claude/hooks/safe-install-typosquat-allow.json` | Names you've decided are legitimate despite looking like a squat. Starts empty. |
 | `~/.claude/hooks/safe-install-guard.log` | Append-only record of every block and every allowed install. Mode 0600. |
-| `~/.claude/settings.json` | Registers the hook (`PreToolUse` / `Bash`) and carries the deny-list. |
+| `~/.claude/settings.json` | Registers the hook (`PreToolUse` / `Bash`) and carries the user-level deny-list (~91 rules — the install ones plus unrelated git and secret-file protections). |
+| `/Library/Application Support/ClaudeCode/managed-settings.json` | The **load-bearing** deny-list: 49 install rules, root-owned. A project cannot override it and `disableAllHooks` cannot switch it off. The user-level list is a superset of it, not a replacement. |
 
 ### How it decides (and why it parses instead of pattern-matching)
 
@@ -211,7 +216,9 @@ exact command to run themselves.**
 
 Before install tasks can enter a plan:
 
-- **`gsd-phase-researcher`** runs `gsd-tools query package-legitimacy check` and writes
+- **`gsd-phase-researcher`** runs the legitimacy check — `node ~/.claude/gsd-core/bin/gsd-tools.cjs
+  package-legitimacy check --ecosystem <npm|pypi|crates> <pkg>…`, which returns JSON per
+  package (`gsd-tools` is not a binary on `PATH`) — and writes
   a `## Package Legitimacy Audit` table into `RESEARCH.md` — package, age, weekly
   downloads, source repo, verdict, disposition. Registry existence alone is explicitly
   *not* enough to mark a package verified: a slopsquatted package also passes
@@ -281,12 +288,16 @@ source ~/.claude/hooks/sfw-aliases.zsh
 Run all three after any change to the guard:
 
 ```
-bash ~/.claude/hooks/tests/runner.sh              # 299 cases, incl. live registry + OSV
-bash ~/.claude/hooks/tests/runner.sh --fast       # offline subset (skips 9 network cases)
-bash ~/.claude/hooks/tests/runner-multiline.sh    # 10 multi-line / continuation cases
-bash ~/.claude/hooks/tests/meta-test.sh           # proves the suite can actually fail
-bash ~/.claude/hooks/tests/check-managed-parity.sh # root-owned copy is present & sufficient
+bash ~/.claude/hooks/tests/runner.sh               # 323 cases; 9 of them hit the network
+bash ~/.claude/hooks/tests/runner.sh --fast        # the other 314, offline
+bash ~/.claude/hooks/tests/runner-multiline.sh     # 10 multi-line / continuation cases
+bash ~/.claude/hooks/tests/meta-test.sh            # suite fails in BOTH directions
+bash ~/.claude/hooks/tests/check-fastpath-vocabulary.sh  # fast path covers the checker
+bash ~/.claude/hooks/tests/check-managed-parity.sh # repo / live / root-owned all agree
 ```
+
+Only 9 cases are networked (the OSV and registry-age ones); `--fast` skips exactly those.
+That matters because it is easy to assume a `--fast` run has exercised the malware path.
 
 **Run the parity check after every change.** Both `runner.sh` and `probe.sh` default to
 the *user* copy of the guard, so a green run says nothing about the root-owned copy. Edit
@@ -308,12 +319,21 @@ install-shaped command to test the guard, the live guard would block you first. 
 `GUARD=<path>` to test a different copy — for example the root-owned one after
 promoting, or a deliberately broken one.
 
-Two things worth knowing about the harness itself. `probe.sh` and `runner.sh` are
+Three things worth knowing about the harness itself. `probe.sh` and `runner.sh` are
 line-oriented and structurally *cannot* express a command that spans lines — which is
 exactly how the `cmd && \`-newline continuation bypass survived the first review.
-That's what `runner-multiline.sh` exists for. And a suite that cannot fail proves
-nothing, which is what `meta-test.sh` checks: it points the suite at a guard that
-allows everything and asserts the suite goes red (165 of the 242 cases should fail).
+That's what `runner-multiline.sh` exists for.
+
+A suite that cannot fail proves nothing, which is what `meta-test.sh` checks — in **both**
+directions. It points the suite at an always-allow guard (every block case must fail) and
+then at an always-block guard (every allow case must fail). The second direction was
+missing at first, so nothing established that the ~90 false-positive cases had any teeth.
+
+And `check-fastpath-vocabulary.sh` exists because the guard's keyword pre-filter can skip
+the parser entirely. A term the checker blocks on but the filter misses is *silently*
+dead — parser correct, never invoked, all suites green. That happened twice (`gh`, then
+csh/tcsh/ash/at/batch/make), so the pattern is now **generated** from
+`safe-install-check.js --emit-vocabulary` and this test fails if the two drift.
 
 ---
 

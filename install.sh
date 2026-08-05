@@ -21,7 +21,7 @@ CHECK_ONLY=0
 [ "${1:-}" = "--check" ] && CHECK_ONLY=1
 
 HOOK_FILES="safe-install-guard.sh safe-install-check.js safe-install-popular-packages.json safe-install-typosquat-allow.json sfw-aliases.zsh"
-TEST_FILES="runner.sh runner-multiline.sh meta-test.sh probe.sh check-managed-parity.sh cases-multiline.txt"
+TEST_FILES="runner.sh runner-multiline.sh meta-test.sh probe.sh check-managed-parity.sh check-fastpath-vocabulary.sh cases-multiline.txt"
 DOC_TO_HOOKS="COMPUTER-LEVEL-INSTALL.md VERIFICATION-PROMPT.md"
 
 drift=0

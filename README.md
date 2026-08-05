@@ -55,7 +55,10 @@ copy stays a real file rather than a link into a writable repo.
 
 ## How it works
 
-Two layers, at two different moments, each able to catch a bad package alone.
+Two layers, at two different moments — complementary rather than independently
+sufficient. The planning layer has no malware feed (a known-compromised package scores
+only "suspicious" there, on low downloads), and the runtime layer never sees a dependency
+that was rejected during design. Each covers what the other structurally cannot.
 
 **Planning layer** — before an install is ever proposed, a package must clear existence,
 age, download-count, source-repo and postinstall-script checks. Catches hallucinated
@@ -79,17 +82,23 @@ had one cause: position was never considered.
 ## Testing
 
 ```
-bash tests/runner.sh                 # 299 cases (hits the network)
-bash tests/runner.sh --fast          # offline subset
-bash tests/runner-multiline.sh       # line-continuation / heredoc shapes
-bash tests/meta-test.sh              # proves the suite can actually fail
-bash tests/check-managed-parity.sh   # proves the root-owned copy is sufficient alone
+bash tests/runner.sh                        # 323 cases; 9 of them hit the network
+bash tests/runner.sh --fast                 # the other 314, offline
+bash tests/runner-multiline.sh              # line-continuation / heredoc shapes
+bash tests/meta-test.sh                     # suite fails in BOTH directions
+bash tests/check-fastpath-vocabulary.sh     # fast path covers the checker's vocabulary
+bash tests/check-managed-parity.sh          # repo / live / root-owned all agree
 ```
 
-Two things worth knowing about the harness. It keeps command strings **inside files**,
+Three things worth knowing about the harness. It keeps command strings **inside files**,
 because typing an install-shaped command to test the guard gets you blocked by the guard.
-And `meta-test.sh` exists because a suite that cannot fail proves nothing — it points the
-suite at a gutted guard and asserts it goes red.
+`meta-test.sh` exists because a suite that cannot fail proves nothing — it points the
+suite at an always-allow guard *and* an always-block guard, so both the block cases and
+the false-positive cases are shown to have teeth. And `check-fastpath-vocabulary.sh`
+guards the nastiest failure shape in the system: the hook's keyword pre-filter can skip
+the parser entirely, so a term the checker blocks on but the filter misses is silently
+dead while every suite stays green. The pattern is generated from the checker rather than
+maintained by hand, and that test fails if they drift.
 
 Cases are tagged `[RT]`, `[RT2]`, `[RT3]` by the adversarial round that found them. Each
 one encodes a real bypass or false positive. Don't delete one without understanding what
