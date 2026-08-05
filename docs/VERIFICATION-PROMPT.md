@@ -25,11 +25,17 @@ defends against it in two layers:
   command substitutions, and flags installs only in **command position**. It requires
   installs to route through Socket Firewall (`sfw`) and runs three checks on named npm
   packages: typosquat edit-distance, a release-age floor, and OSV.dev known-malware
-  advisories. Backed by a static deny-list in `~/.claude/settings.json`.
+  advisories. Backed by TWO deny-lists: `~/.claude/settings.json` (~91 rules, includes
+  unrelated git and secret-file protections) and the root-owned managed one (49 install
+  rules), which is the load-bearing copy.
 - **Planning layer** — GSD agent contracts that require a package-legitimacy audit
-  (`gsd-tools query package-legitimacy check`, thresholds in
-  `~/.claude/gsd-core/bin/lib/package-legitimacy.cjs`) before install tasks can enter
-  a plan, with blocking human checkpoints for anything suspicious.
+  before install tasks can enter a plan, with blocking human checkpoints for anything
+  suspicious. Invoked as `node ~/.claude/gsd-core/bin/gsd-tools.cjs package-legitimacy
+  check --ecosystem <npm|pypi|crates> <pkg>…` (there is no `gsd-tools` binary on PATH);
+  thresholds live in `~/.claude/gsd-core/bin/lib/package-legitimacy.cjs`.
+
+The two layers are **complementary, not independently sufficient**: the planning layer
+has no malware feed, so a known-compromised package scores only `SUS` there.
 
 ## How to test without blocking yourself
 
@@ -38,13 +44,17 @@ Bash tool will be blocked. Test through the harnesses instead — they keep the
 command strings inside files:
 
 ```
-bash ~/.claude/hooks/tests/runner.sh              # 299 cases (uses network)
-bash ~/.claude/hooks/tests/runner.sh --fast       # offline subset
-bash ~/.claude/hooks/tests/runner-multiline.sh    # multi-line / continuation cases
-bash ~/.claude/hooks/tests/meta-test.sh           # proves the suite can fail
+bash ~/.claude/hooks/tests/runner.sh               # 323 cases; only 9 hit the network
+bash ~/.claude/hooks/tests/runner.sh --fast        # the other 314, offline
+bash ~/.claude/hooks/tests/runner-multiline.sh     # multi-line / continuation cases
+bash ~/.claude/hooks/tests/meta-test.sh            # suite must fail in BOTH directions
+bash ~/.claude/hooks/tests/check-fastpath-vocabulary.sh  # filter covers the checker
 bash ~/.claude/hooks/tests/check-managed-parity.sh # three-way drift: repo / live / root-owned
-bash ~/.claude/hooks/tests/probe.sh <file>        # your own candidates, one per line
+bash ~/.claude/hooks/tests/probe.sh <file>         # your own candidates, one per line
 ```
+
+Only 9 of the 323 are networked, so a `--fast` run has NOT exercised the OSV malware
+path. Do not let a green `--fast` stand in for that.
 
 The source of this system is the repo at `~/Documents/GitHub/ai-slop-defense`; `~/.claude`
 is a deployment of it. Read the repo's `README.md` for the map. Do not edit the live hooks
@@ -62,17 +72,30 @@ feed JSON into the guard directly.
 
 ## History you should be skeptical of
 
-This system has been through **three** adversarial reviews. Round 1 found that regex
-matching was the wrong architecture and it was rewritten as a parser. Round 2 found ~30
-parser bugs. Round 3 found the command-wrapper class (`trap`, shell functions, `alias`,
-`script`, `parallel`, `expect`), inline interpreter payloads (`node -e`, `python3 -c`), a
-heredoc false positive, and three structural defects: `sfw` was a purely lexical token so
-`alias sfw=` forged routing; the RCE gate's second condition compared a boolean against a
-string and was dead code; and a bare trailing pipe plus newline severed the fetcher from
-the shell. All fixed, each with a case tagged `[RT]`, `[RT2]` or `[RT3]`.
+This system has been through **four** adversarial reviews, which between them found
+roughly seventy real bugs. Round 1: regex matching was the wrong architecture; rewritten
+as a parser. Round 2: ~30 parser bugs. Round 3: the command-wrapper class (`trap`, shell
+functions, `alias`, `script`, `parallel`, `expect`), inline interpreter payloads, a
+heredoc false positive, and three structural defects (`sfw` was a purely lexical token so
+`alias sfw=` forged routing; the RCE gate had a dead condition comparing a boolean to a
+string; a bare trailing pipe plus newline severed the fetcher from the shell). Round 4
+found six more bypasses — the fast-path filter missing `csh`/`tcsh`/`ash`/`at`/`batch`/
+`make`; process substitution (`bash < <(cat f)`) evading a gate the pipe form was already
+fixed for; `/dev/fd/0` and `/proc/self/fd/0` not counting as stdin; `export x='…'; $x`
+hiding an assignment; `eval $x`; and `x=$'…'` plus undecoded `\x` escapes. All fixed,
+each with a case tagged `[RT]` … `[RT4]`.
 
-**Three rounds finding that much means a fourth would probably find more.** Assume there
-are remaining bugs and go looking, rather than confirming cases that already pass.
+**Four rounds finding that much means a fifth will probably find something.** Assume
+there are remaining bugs and go looking, rather than confirming cases that already pass.
+
+Round 4's most valuable finding was not a bypass at all. It was that
+`~/.claude/hooks/sfw-aliases.zsh` had silently broken **every package manager for every
+agent on the machine** (exit 127) — because Claude Code's shell snapshot captured its
+wrapper functions but not the helper they called, and the file's stated premise ("Claude
+Code's Bash tool never loads these") was simply false. All 299 tests stayed green,
+because the guard's own registry lookups bypass the shell. **A control described as
+working that is not working is worth more than another parser bug.** Look for that class
+specifically: claims in documentation that no test actually exercises.
 
 Two approaches were evaluated and deliberately REJECTED — do not re-propose them without
 new evidence, and treat re-litigating them as lower value than finding a new bug:
@@ -99,18 +122,32 @@ new evidence, and treat re-litigating them as lower value than finding a new bug
   user-level hooks, and are managed hooks exempt? Confirm against official docs. If so,
   any security property resting on a user-level-only hook is one line in a cloned repo
   away from being off.
-- Check whether `~/.zshrc` sources `~/.claude/hooks/sfw-aliases.zsh`, and whether
-  `sfw` is on PATH (`which sfw`). Report whether a manual terminal install would be
-  screened.
+- Check whether `~/.zshrc` sources `~/.claude/hooks/sfw-aliases.zsh` and whether `sfw` is
+  on PATH. Then verify the aliases in **both** shells, because they behave differently
+  and the last round found them fully broken in one of them:
+    `zsh -i -c 'type npm; npm --version'`   (interactive: should wrap AND work)
+    `zsh -c 'type npm'`                      (non-interactive: should be the real binary)
+  Also run `npm --version` in your own Bash tool. If it errors, say so loudly — that is
+  every package manager broken for every agent, and no test in the suite would catch it.
 
 **2. The regression suite is honest.**
-Read `~/.claude/hooks/tests/runner.sh` before running it. Does each case actually
-assert what its name claims? Are there cases that would pass even if the guard were
-gutted? Run `meta-test.sh` — but also read it, and satisfy yourself it proves what it
-claims. **A suite that cannot fail is worthless.** Separately: does the *fast path* in
-`safe-install-guard.sh` (a keyword pre-filter that skips the parser) match everything
-the checker's vocabulary covers? A manager present in the checker but missing from the
-pre-filter is silently unguarded — that exact bug happened once with `gh`.
+Read `~/.claude/hooks/tests/runner.sh` before running it. Does each case actually assert
+what its name claims? Run `meta-test.sh` — it now points the suite at an always-allow
+guard *and* an always-block guard, so both halves are shown to have teeth; read it and
+judge whether that is really what it proves. **A suite that cannot fail is worthless.**
+
+Two known weaknesses to push on rather than rediscover:
+- Every block case asserts only the **exit code**, never the reason. A case named "OSV
+  known-malware" would pass identically if the block came from the age floor. Spot-check
+  the reasons by hand for the cases where it matters.
+- The fast path in `safe-install-guard.sh` skips the parser entirely when its keyword
+  filter finds nothing, so a term the checker blocks on but the filter misses is
+  *silently* dead — parser correct, never invoked, every suite green. That failed twice
+  (`gh`, then six terms). The pattern is now GENERATED from
+  `safe-install-check.js --emit-vocabulary` with `check-fastpath-vocabulary.sh`
+  enforcing it. **Attack that mechanism**: is the emitted vocabulary itself complete? Add
+  a token to the checker and confirm the test catches it. Can a command reach a block
+  path using no vocabulary term at all?
 
 **3. Hunt for bypasses the previous rounds missed.**
 Write your own candidate lists and probe them. Productive directions, given where bugs
