@@ -20,8 +20,11 @@ CL="$HOME/.claude"
 CHECK_ONLY=0
 [ "${1:-}" = "--check" ] && CHECK_ONLY=1
 
-HOOK_FILES="safe-install-guard.sh safe-install-check.js safe-install-popular-packages.json safe-install-typosquat-allow.json sfw-aliases.zsh"
-TEST_FILES="runner.sh runner-multiline.sh meta-test.sh probe.sh check-managed-parity.sh check-fastpath-vocabulary.sh cases-multiline.txt"
+# Two guards ship from this repo. safe-install-* is also promoted to the root-owned
+# managed layer; main-branch-guard.sh is deliberately user-level only -- see README
+# "The main-branch guard" for why.
+HOOK_FILES="safe-install-guard.sh safe-install-check.js safe-install-popular-packages.json safe-install-typosquat-allow.json sfw-aliases.zsh main-branch-guard.sh"
+TEST_FILES="runner.sh runner-multiline.sh meta-test.sh probe.sh check-managed-parity.sh check-fastpath-vocabulary.sh cases-multiline.txt main-branch-guard-cases.sh"
 DOC_TO_HOOKS="COMPUTER-LEVEL-INSTALL.md VERIFICATION-PROMPT.md"
 
 drift=0
@@ -54,13 +57,18 @@ else
   for f in $DOC_TO_HOOKS; do cp "$REPO/docs/$f" "$CL/hooks/$f"; done
   cp "$REPO/docs/SLOPSQUAT-DEFENSE.md" "$CL/SLOPSQUAT-DEFENSE.md"
   cp "$REPO/managed-settings.staged.json" "$CL/managed-settings.staged.json"
-  chmod +x "$CL/hooks/safe-install-guard.sh" "$CL/hooks/safe-install-check.js" "$CL"/hooks/tests/*.sh
+  chmod +x "$CL/hooks/safe-install-guard.sh" "$CL/hooks/safe-install-check.js" \
+           "$CL/hooks/main-branch-guard.sh" "$CL"/hooks/tests/*.sh
   echo "deployed to $CL"
 fi
 
 echo
-echo "=== regression suite (offline) ==="
+echo "=== safe-install regression suite (offline) ==="
 bash "$CL/hooks/tests/runner.sh" --fast 2>&1 | sed -n '/^FAIL/p; /passed,/p'
+
+echo
+echo "=== main-branch-guard suite ==="
+bash "$CL/hooks/tests/main-branch-guard-cases.sh" 2>&1 | sed -n '/^FAIL/p; /passed,/p'
 
 cat <<'NOTE'
 

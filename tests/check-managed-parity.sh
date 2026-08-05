@@ -20,8 +20,22 @@ MANAGED="/Library/Application Support/ClaudeCode"
 MH="$MANAGED/hooks"
 USER_H="$HOME/.claude/hooks"
 REPO="${SLOP_DEFENSE_REPO:-$HOME/Documents/GitHub/ai-slop-defense}"
-FILES="safe-install-guard.sh safe-install-check.js safe-install-popular-packages.json safe-install-typosquat-allow.json"
-TEST_FILES="runner.sh runner-multiline.sh meta-test.sh probe.sh check-managed-parity.sh check-fastpath-vocabulary.sh cases-multiline.txt"
+# Two file sets, because the two guards live at different depths.
+#
+#   MANAGED_FILES — promoted to the root-owned layer as well as ~/.claude. Checked in
+#                   BOTH section 1 (repo vs live) and section 3 (live vs managed).
+#   USER_FILES    — everything deployed to ~/.claude. A superset of MANAGED_FILES.
+#
+# `main-branch-guard.sh` is user-level BY DECISION, not by omission: the git protections
+# in ~/.claude/settings.json are permission deny rules rather than hooks, and permissions
+# merge across scopes, so a project cannot remove them even with `"disableAllHooks": true`
+# -- the explicit forms stay blocked with every hook off. Only what the hook adds over
+# static matching (bare `git push` on main, `git -C <dir> push`, the `gh api` route) rides
+# on the hook. Threat model is a careless agent, not a malicious one. Keeping the two sets
+# separate is what lets section 3 stay honest instead of reporting permanent false drift.
+MANAGED_FILES="safe-install-guard.sh safe-install-check.js safe-install-popular-packages.json safe-install-typosquat-allow.json"
+USER_FILES="$MANAGED_FILES main-branch-guard.sh"
+TEST_FILES="runner.sh runner-multiline.sh meta-test.sh probe.sh check-managed-parity.sh check-fastpath-vocabulary.sh cases-multiline.txt main-branch-guard-cases.sh"
 NODE_BIN="$(command -v node || echo node)"
 TMPD="$(mktemp -d)"
 trap 'rm -rf "$TMPD"' EXIT
@@ -29,7 +43,7 @@ rc=0
 
 echo "=== 1. repo (source of truth) vs live user config ==="
 if [ -d "$REPO/hooks" ]; then
-  for f in $FILES sfw-aliases.zsh; do
+  for f in $USER_FILES sfw-aliases.zsh; do
     if [ ! -f "$REPO/hooks/$f" ]; then echo "FAIL  $f missing from repo"; rc=1
     elif diff -q "$REPO/hooks/$f" "$USER_H/$f" >/dev/null 2>&1; then echo "OK    $f"
     else echo "DRIFT $f — repo and ~/.claude disagree; run install.sh or sync-from-live.sh"; rc=1; fi
@@ -78,10 +92,22 @@ fi
 
 echo
 echo "=== 3. drift: live user config vs managed copy ==="
-for f in $FILES; do
+for f in $MANAGED_FILES; do
   if [ ! -f "$MH/$f" ]; then echo "FAIL  $f MISSING from the managed layer"; rc=1
   elif diff -q "$USER_H/$f" "$MH/$f" >/dev/null 2>&1; then echo "OK    $f identical"
   else echo "DRIFT $f — the root copy is enforcing a DIFFERENT checker than you just tested"; rc=1; fi
+done
+# State the deliberate absence out loud. A file silently missing from a security layer and
+# a file intentionally not promoted look identical in a diff; only one of them is fine.
+for f in $USER_FILES; do
+  case " $MANAGED_FILES " in
+    *" $f "*) ;;
+    *) if [ -f "$MH/$f" ]; then
+         echo "NOTE  $f IS in the managed layer though it is user-level by decision — harmless, but the two are now out of step with the README"
+       else
+         echo "OK    $f user-level only (by decision, not drift)"
+       fi ;;
+  esac
 done
 
 echo
@@ -168,6 +194,14 @@ CHECKER="$MH/safe-install-check.js" GUARD="$MH/safe-install-guard.sh" \
   bash "$HOME/.claude/hooks/tests/check-fastpath-vocabulary.sh" 2>&1 | sed -n '/FASTPATH/p; /^FAIL/p'
 CHECKER="$MH/safe-install-check.js" GUARD="$MH/safe-install-guard.sh" \
   bash "$HOME/.claude/hooks/tests/check-fastpath-vocabulary.sh" >/dev/null 2>&1 || rc=1
+
+echo
+echo "=== 7. the main-branch guard passes its own suite ==="
+# The second guard has one copy (user-level, see the file-set note at the top), so this
+# runs against ~/.claude. Included here rather than left to install.sh so that "parity is
+# green" means BOTH guards are known-good, not just the one with three copies.
+bash "$HOME/.claude/hooks/tests/main-branch-guard-cases.sh" 2>&1 | sed -n '/^FAIL/p; /passed,/p; /MAIN-BRANCH-GUARD OK/p'
+bash "$HOME/.claude/hooks/tests/main-branch-guard-cases.sh" >/dev/null 2>&1 || rc=1
 
 echo
 if [ "$rc" -eq 0 ]; then
