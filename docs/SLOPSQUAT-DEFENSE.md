@@ -310,7 +310,7 @@ To try your own ideas, put one command per line in a file and probe it:
 bash ~/.claude/hooks/tests/probe.sh <file>       # prints ALLOW/BLOCK per line
 ```
 
-Cases tagged `[RT]` and `[RT2]` in the suite each came from an adversarial review and
+Cases tagged `[RT]` through `[RT5]` in the suite each came from an adversarial review and
 each represents a real bypass or false positive that was found and fixed. Don't delete
 one without understanding what it was protecting.
 
@@ -327,13 +327,18 @@ That's what `runner-multiline.sh` exists for.
 A suite that cannot fail proves nothing, which is what `meta-test.sh` checks — in **both**
 directions. It points the suite at an always-allow guard (every block case must fail) and
 then at an always-block guard (every allow case must fail). The second direction was
-missing at first, so nothing established that the ~90 false-positive cases had any teeth.
+missing at first, so nothing established that the ~99 false-positive cases had any teeth.
 
 And `check-fastpath-vocabulary.sh` exists because the guard's keyword pre-filter can skip
 the parser entirely. A term the checker blocks on but the filter misses is *silently*
-dead — parser correct, never invoked, all suites green. That happened twice (`gh`, then
-csh/tcsh/ash/at/batch/make), so the pattern is now **generated** from
-`safe-install-check.js --emit-vocabulary` and this test fails if the two drift.
+dead — parser correct, never invoked, all suites green. That has happened three times
+(`gh`; then csh/tcsh/ash/at/batch/make; then ANSI-C encoded manager names like
+`$'\x6e\x70\x6d'`, which the checker decodes but a plaintext filter cannot see). So the
+pattern is **generated** from `safe-install-check.js --emit-vocabulary`, and the test
+asserts coverage *functionally* — every vocabulary token survives the live filter, the
+filter still skips ordinary commands, and an encoded manager name still reaches the
+parser. It deliberately does **not** string-compare the two patterns: that would go red on
+cosmetic reordering while staying green on a pattern that misses a real token.
 
 ---
 
@@ -391,7 +396,25 @@ system working. Escalating to the human is a successful outcome, not a failure.
   is recorded with a timestamp and the command.
 - **Reviewing the defense from scratch** — `~/.claude/hooks/VERIFICATION-PROMPT.md` is
   a prompt written for a fresh Claude session to audit all of this adversarially,
-  including instructions to report where the documentation is wrong.
+  including instructions to report where the documentation is wrong. **Read the note at
+  the top of that file first: the scheduled rounds are over.**
+
+### Maintenance, not audit
+
+Five adversarial rounds are complete and **no sixth is scheduled**. The findings
+converged — round 1 invalidated the architecture, round 5 found a stray `--`, a `screen`
+flag form, an encoding and a depth constant — and every one is pinned shut by a regression
+case, which is what makes stopping safe rather than optimistic.
+
+Re-run the verification prompt **only** on a material change to `safe-install-check.js`:
+a new package manager, a new command-runner class, a parser or fast-path change. Scope it
+to what changed. The "Known limits" below are **accepted**, not a backlog; re-opening one
+needs a new threat, not another round. The threat model is an agent that is careless, not
+malicious, and that threat is covered.
+
+If you change the guard, the loop is: run all five harnesses → `install.sh` → the `sudo
+cp` promote → `check-managed-parity.sh` green → commit **and push**. A passing suite is a
+claim; parity is the evidence.
 
 ## Known limits (accepted, not hidden)
 
@@ -433,10 +456,28 @@ system working. Escalating to the human is a successful outcome, not a failure.
   check, and Socket Firewall.
 - **OSV coverage isn't instant.** A brand-new malicious package may have no advisory
   yet. That is exactly what the age floor is for; the two checks cover each other's gap.
-- **Advisory lookups fail open.** If OSV or the npm registry is unreachable, that
-  package's check is skipped rather than blocking your work. Socket Firewall remains in
-  the path. The same is true if the parser throws: ambiguity allows, so the guard can
-  never wedge unrelated Bash calls. The deny-list is the backstop for that case.
+- **Advisory lookups fail open; the time budget fails CLOSED.** These are different, and
+  the distinction matters. If OSV or the npm registry is *unreachable*, that package's
+  check is skipped and noted rather than blocking your work — Socket Firewall remains in
+  the path. Same if the parser throws: ambiguity allows, so the guard can never wedge
+  unrelated Bash calls, and the deny-list is the backstop. **But running out of time is
+  not the same as looking and failing.** The checks run concurrently under a budget held
+  below the hook's registered timeout, and any package the budget could not reach is
+  BLOCKED as unverified. That inverts a real fail-open: a hook that overruns its timeout
+  is killed, and Claude Code then proceeds *as if no hook existed* — so a wide
+  `sfw npm install <20+ deps>` used to disable typosquat, age and malware screening
+  entirely, silently, on the exact shape the block message recommends. If you hit the
+  budget block, install in smaller batches or use `package.json` + `sfw npm ci`.
+- **Transitive dependencies are never screened.** Only the names on the command line are
+  checked. `event-stream@3.3.6` — the real 2018 npm compromise — is allowed here, because
+  the malware lived in a *dependency* of that package rather than in the package you
+  named. Socket Firewall is the layer that sees those fetches; the parser never does.
+- **Specs with no registry name skip all three checks.** `user/repo`, `github:user/repo`,
+  git URLs and tarball URLs have no name to look up, so typosquat, age and OSV cannot
+  apply. The routing requirement still holds and the spec is written to the guard log, but
+  an agent refused on a name can retry as `user/name` and clear everything. Blocking the
+  form outright would break installing from a fork, which is ordinary work — so this is
+  logged rather than denied.
 - **Typosquat checking is npm-only.** PyPI and crates.io packages get sfw screening,
   the routing requirement, and the GSD planning gate, but no edit-distance check —
   the popular-package list is npm names.

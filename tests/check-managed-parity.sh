@@ -22,6 +22,9 @@ USER_H="$HOME/.claude/hooks"
 REPO="${SLOP_DEFENSE_REPO:-$HOME/Documents/GitHub/ai-slop-defense}"
 FILES="safe-install-guard.sh safe-install-check.js safe-install-popular-packages.json safe-install-typosquat-allow.json"
 TEST_FILES="runner.sh runner-multiline.sh meta-test.sh probe.sh check-managed-parity.sh check-fastpath-vocabulary.sh cases-multiline.txt"
+NODE_BIN="$(command -v node || echo node)"
+TMPD="$(mktemp -d)"
+trap 'rm -rf "$TMPD"' EXIT
 rc=0
 
 echo "=== 1. repo (source of truth) vs live user config ==="
@@ -84,6 +87,7 @@ done
 echo
 echo "=== 4. managed settings ==="
 MS="$MANAGED/managed-settings.json"
+STAGED="$REPO/managed-settings.staged.json"
 if [ -f "$MS" ]; then
   hookpath="$(jq -r '.hooks.PreToolUse[0].hooks[0].command // ""' "$MS" 2>/dev/null)"
   echo "OK    managed-settings.json present ($(jq -r '.permissions.deny | length' "$MS" 2>/dev/null) deny rules)"
@@ -91,6 +95,59 @@ if [ -f "$MS" ]; then
     *"$MH/safe-install-guard.sh"*) echo "OK    hook points at the managed guard" ;;
     *) echo "FAIL  hook command does not reference the managed guard: $hookpath"; rc=1 ;;
   esac
+
+  # The repo's STAGED settings vs the ENFORCED root-owned file. Nothing compared these
+  # before: this section only checked presence, printed a deny COUNT (of the live file,
+  # so it could never disagree with itself) and matched the hook path. Promotion is a
+  # manual `sudo cp`, so the enforced file can lag the repo indefinitely while every
+  # check reports OK — demonstrated in round 5 with a staged file gutted to one deny rule
+  # and no hooks block at all, which changed nothing here. Compared semantically (sorted
+  # keys) so formatting alone is not a failure.
+  if [ ! -f "$STAGED" ]; then
+    echo "SKIP  no managed-settings.staged.json in the repo to compare against"
+  elif diff -q <(jq -S . "$STAGED" 2>/dev/null) <(jq -S . "$MS" 2>/dev/null) >/dev/null 2>&1; then
+    echo "OK    staged managed-settings matches the enforced root-owned file"
+  else
+    echo "FAIL  the repo's managed-settings.staged.json does NOT match the enforced"
+    echo "      $MS — the root layer is running different policy than the repo describes."
+    echo "      Re-promote with the sudo cp lines in docs/COMPUTER-LEVEL-INSTALL.md."
+    sd="$(jq -r '.permissions.deny | length' "$STAGED" 2>/dev/null || echo '?')"
+    ld="$(jq -r '.permissions.deny | length' "$MS" 2>/dev/null || echo '?')"
+    echo "      deny rules: staged=$sd enforced=$ld"
+    jq -r '.permissions.deny[]' "$STAGED" 2>/dev/null | sort > "$TMPD/staged.deny"
+    jq -r '.permissions.deny[]' "$MS" 2>/dev/null | sort > "$TMPD/live.deny"
+    missing="$(comm -23 "$TMPD/staged.deny" "$TMPD/live.deny")"
+    extra="$(comm -13 "$TMPD/staged.deny" "$TMPD/live.deny")"
+    # Deny rules contain spaces (`Bash(npm install:*)`), so read line-wise, not word-wise.
+    [ -n "$missing" ] && { echo "      staged but NOT enforced:"; printf '%s\n' "$missing" | sed 's/^/        /'; }
+    [ -n "$extra" ]   && { echo "      enforced but NOT staged:"; printf '%s\n' "$extra"   | sed 's/^/        /'; }
+    rc=1
+  fi
+
+  # The checker's verification budget must stay strictly UNDER every registered hook
+  # timeout. If it did not, the hook would be killed before the checker could return a
+  # verdict -- and Claude Code treats a timed-out hook as ABSENT, so the tool call
+  # proceeds unguarded. That is the round-5 fail-open; this keeps the two numbers from
+  # drifting back into it.
+  budget_ms="$("$NODE_BIN" "$MH/safe-install-check.js" --emit-budget 2>/dev/null)"
+  if [ -z "${budget_ms:-}" ]; then
+    echo "FAIL  managed checker does not support --emit-budget (is it a stale copy?)"; rc=1
+  else
+    for sf in "$MS" "$HOME/.claude/settings.json"; do
+      [ -f "$sf" ] || continue
+      tmo="$(jq -r '[.hooks.PreToolUse[]?.hooks[]? | select(.command // "" | test("safe-install-guard")) | .timeout // empty] | min // empty' "$sf" 2>/dev/null)"
+      if [ -z "$tmo" ]; then
+        echo "WARN  no explicit timeout on the guard hook in $(basename "$sf") — the platform default applies"
+      elif [ "$((tmo * 1000))" -gt "$budget_ms" ]; then
+        echo "OK    $(basename "$sf") hook timeout ${tmo}s > checker budget $((budget_ms / 1000))s"
+      else
+        echo "FAIL  $(basename "$sf") hook timeout ${tmo}s is NOT greater than the checker's"
+        echo "      ${budget_ms}ms budget — the hook can be killed before it returns a verdict,"
+        echo "      and a timed-out hook is treated as absent. Raise the timeout or lower the budget."
+        rc=1
+      fi
+    done
+  fi
 else
   echo "FAIL  managed-settings.json missing"; rc=1
 fi

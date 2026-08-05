@@ -40,7 +40,7 @@
  */
 'use strict';
 
-const { execFileSync } = require('node:child_process');
+const { execFile } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -51,6 +51,15 @@ const path = require('node:path');
 // was already correct and the pre-filter silently starved it, which is the worst shape
 // a bug can take — a security control that looks green while never running.
 const EMIT_VOCAB = process.argv[2] === '--emit-vocabulary';
+
+// How long this process may spend verifying packages before it gives up and says so.
+// Exposed via `--emit-budget` so the harness can assert it stays strictly UNDER the
+// hook's registered timeout: if the budget were the larger of the two, the hook would be
+// killed before the checker could decide, and Claude Code treats a timed-out hook as
+// absent — which is precisely the silent fail-open round 5 found. [RT5]
+const EMIT_BUDGET = process.argv[2] === '--emit-budget';
+const BUDGET_MS = Number(process.env.SAFE_INSTALL_BUDGET_MS || 14000);
+if (EMIT_BUDGET) { process.stdout.write(`${BUDGET_MS}\n`); process.exit(0); }
 
 const minAgeDays = Number(process.argv[2] || '7');
 const rawCmd = process.argv[3] || '';
@@ -580,6 +589,12 @@ function stripPrefixes(tokens) {
   let guard = 0;
   while (k < tokens.length && guard++ < 200) {
     const t = cleanTok(tokens[k]);
+    // A bare `--` can never BE a command, so in head position it is transparent noise
+    // the shell steps over. Falling through to the `break` below left it AS the head,
+    // which is why `sfw -- npm install <squat>` matched nothing at all — the sfw branch
+    // hands the remainder back here and the install went unseen. Sibling half of the
+    // subcommandOf fix. [RT5]
+    if (t === '--') { k++; continue; }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) { k++; continue; }
     const b = base(tokens[k]);
     if (SHELL_KEYWORDS.has(b)) { k++; continue; }
@@ -607,12 +622,27 @@ function subcommandOf(rest, mgr) {
   const vf = valueFlagsFor(mgr);
   for (let k = 0; k < rest.length; k++) {
     const t = cleanTok(rest[k]);
-    if (t === '--') return null;
+    // `npm -- install left-pad` really installs: npm skips the `--` and keeps parsing.
+    // Reading it as "there is no subcommand" made a stray token a COMPLETE bypass of
+    // every layer — both hooks and both deny-lists (whose rules are literal prefixes,
+    // so `Bash(npm install:*)` never matches `npm -- install …`). No obfuscation, no
+    // multi-step, and no legitimate command means "npm, do nothing" this way. Skip it
+    // and keep scanning, which is what packageArgsAfter below has always done. [RT5]
+    if (t === '--') continue;
     if (t.startsWith('-')) { if (vf.has(t)) k++; continue; }
     return t.toLowerCase();
   }
   return null;
 }
+
+// A spec carrying no registry NAME — `user/repo`, `github:user/repo`, a git URL, a
+// tarball — cannot be typosquat-, age- or OSV-checked, because all three need a name to
+// look up. The routing requirement still applies, so Socket Firewall sees the fetch, but
+// an agent refused on a name can retry as `user/name` and clear every check. Blocking the
+// form would break installing from a fork, which is ordinary work, so it is LOGGED rather
+// than denied — an accepted limit, recorded instead of hidden. See README "Honest limits".
+// [RT5]
+const noteNonRegistry = (spec) => note(`"${spec}" is not a registry package name, so typosquat, release-age and known-malware screening do NOT apply to it — only Socket Firewall routing does. Treat it as unverified.`);
 
 function packageArgsAfter(rest, subcmd, mgr) {
   const vf = valueFlagsFor(mgr);
@@ -622,9 +652,9 @@ function packageArgsAfter(rest, subcmd, mgr) {
     const t = cleanTok(rest[k]);
     if (!t || t === '--') continue;
     if (t.startsWith('-')) { if (vf.has(t)) k++; continue; }
-    if (t.startsWith('.') || t.startsWith('/')) continue;
-    if (t.includes('://') || t.startsWith('git+') || t.startsWith('file:')) continue;
-    if (t.includes('/') && !t.startsWith('@')) continue;
+    if (t.startsWith('.') || t.startsWith('/')) continue;          // a local path, not a fetch
+    if (t.includes('://') || t.startsWith('git+') || t.startsWith('file:')) { noteNonRegistry(t); continue; }
+    if (t.includes('/') && !t.startsWith('@')) { noteNonRegistry(t); continue; }
     pkgs.push(t);
   }
   return pkgs;
@@ -757,7 +787,35 @@ function analyzeStage(stage, ctx) {
     return;
   }
   if (head === 'tmux' || head === 'screen') {
+    // The QUOTED form: `tmux new-session -d "npm install evil"`.
     for (const t of argsC) if (/\s/.test(t) && t.trim()) analyzeCommand(t, ctx.depth + 1, { upstreamFetch: false });
+    // …and the UNQUOTED form, which is the one an agent actually types:
+    // `screen -dm npm install evil`, `screen -dmS s1 sfw npm install x`,
+    // `tmux new-session -d npm install evil`. Recursing only into args CONTAINING
+    // WHITESPACE meant a plain token run was invisible — and `screen` was already in the
+    // emitted vocabulary, so the fast path dutifully handed these to a parser that had no
+    // handler for them. Green suite, live bypass, exactly the shape this file keeps
+    // getting bitten by. [RT5]
+    //
+    // The walk mirrors what the real binaries do rather than hunting for a manager
+    // anywhere in the args — same command-position rule as everywhere else. Value-taking
+    // flags are matched on their LAST letter so the clustered `-dmS <name>` consumes its
+    // argument just as `-dm -S <name>` does.
+    const VAL = head === 'screen' ? /[SstcehpT]$/ : /[sntecxyfF]$/;
+    let k = 0, hops = 0, sawSub = false;
+    while (k < argsC.length && hops++ < 12) {
+      if (argsC[k].startsWith('-')) {
+        const f = argsC[k]; k++;
+        if (VAL.test(f) && k < argsC.length && !argsC[k].startsWith('-')) k++;
+        continue;
+      }
+      // tmux's first bare word is its SUBCOMMAND (`new-session`, `split-window`, …), and
+      // global flags may precede it (`tmux -f conf new-session -d <cmd>`). screen has no
+      // subcommand — its first bare word is already the command.
+      if (head === 'tmux' && !sawSub) { sawSub = true; k++; continue; }
+      break;
+    }
+    if (k < argsC.length) analyzeCommand(`${routed ? 'sfw ' : ''}${argsC.slice(k).join(' ')}`, ctx.depth + 1, { upstreamFetch: false });
     return;
   }
 
@@ -1288,7 +1346,17 @@ function analyzeSoft(cmd, depth) {
 }
 
 function analyzeCommand(cmd, depth = 0, opts = {}) {
-  if (!cmd || depth > 8) return;
+  if (!cmd) return;
+  // The recursion has to stop somewhere, but stopping SILENTLY made the boundary a
+  // fail-open with nothing written to the log: nine nested subshells or substitutions
+  // carried an install straight through, and the only trace was its absence. Nothing
+  // legitimate nests this deep by accident, so the boundary now reports instead of
+  // shrugging. (In soft mode `block` degrades to a note, which is the right behaviour
+  // for a heredoc body nobody proved was code.) [RT5]
+  if (depth > 8) {
+    block('this command nests other commands more than 8 levels deep, which is past the point the guard can analyze it — so it cannot be shown to be free of an install. Nothing legitimate needs that nesting: split it into separate statements, or stop and hand the human the exact command to run in their own terminal.');
+    return;
+  }
   // NOTE: `key` below folds in softDepth so a soft pass never suppresses the real
   // block that a later hard pass over the same text would produce.
   const key = depth + '' + cmd + '' + (opts.upstreamFetch ? 1 : 0) + (softDepth > 0 ? 'S' : 'H');
@@ -1388,9 +1456,58 @@ function splitSpec(spec) {
   return { name, version };
 }
 
-function fetchTimes(name) {
+// ---- concurrency and the verification budget --------------------------------
+// The hook is registered with a 20s timeout, and Claude Code treats a hook that exceeds
+// its timeout as ABSENT: it is killed and the tool call proceeds. These lookups used to
+// run SERIALLY at roughly a second each, so an install naming ~20 packages silently
+// disabled typosquat, age AND malware screening — on the exact shape the block message
+// tells agents to use (`sfw npm install <many deps>`). No evasion required, nothing
+// logged. Two halves to the fix: run the lookups concurrently, and hold a budget
+// strictly under the hook's timeout so the checker always emits a verdict instead of
+// being killed mid-flight. Whatever the budget could not cover blocks rather than
+// silently passing. [RT5]
+// (BUDGET_MS is declared at the top of the file so `--emit-budget` can report it.)
+const startedAt = Date.now();
+const budgetLeft = () => BUDGET_MS - (Date.now() - startedAt);
+const POOL_SIZE = 8;
+
+// Resolves to null on any failure; never rejects, so one bad lookup cannot take down
+// the run (the caller distinguishes "looked and failed" from "never looked").
+function execFileAsync(file, args, ms) {
+  return new Promise((resolve) => {
+    execFile(file, args, { encoding: 'utf8', timeout: Math.max(1000, ms), maxBuffer: 8 * 1024 * 1024 },
+      (err, stdout) => resolve(err ? null : stdout));
+  });
+}
+
+// Bounded-concurrency map. `undefined` in the result slot means the worker was never
+// run (budget exhausted) — distinct from `null`, which means it ran and failed.
+function pool(items, limit, worker) {
+  return new Promise((resolve) => {
+    if (!items.length) { resolve([]); return; }
+    const results = new Array(items.length);
+    let next = 0, active = 0, done = 0;
+    const launch = () => {
+      while (active < limit && next < items.length) {
+        const i = next++;
+        active++;
+        Promise.resolve()
+          .then(() => worker(items[i], i))
+          .then((r) => { results[i] = r; }, () => { results[i] = null; })
+          .then(() => {
+            active--; done++;
+            if (done === items.length) resolve(results); else launch();
+          });
+      }
+    };
+    launch();
+  });
+}
+
+async function fetchTimes(name) {
+  const o = await execFileAsync('npm', ['view', name, 'time', '--json'], Math.min(15000, budgetLeft()));
+  if (!o) return null;
   try {
-    const o = execFileSync('npm', ['view', name, 'time', '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15000 });
     const times = JSON.parse(o);
     return times && typeof times === 'object' ? times : null;
   } catch { return null; }
@@ -1407,17 +1524,50 @@ function newestAged(times) {
   aged.sort((a, b) => a[1] - b[1]);
   return aged[aged.length - 1][0];
 }
-function osvAdvisories(name, version) {
+const splitIds = (ids) => ({
+  mal: ids.filter((i) => i.startsWith('MAL-')),
+  other: ids.filter((i) => !i.startsWith('MAL-')),
+});
+const idsOf = (vulns) => (vulns || []).map((v) => (v && v.id) || '').filter(Boolean);
+
+async function osvOne(name, version) {
+  const secs = Math.max(1, Math.min(8, Math.floor(budgetLeft() / 1000)));
+  const body = JSON.stringify({ version, package: { name, ecosystem: 'npm' } });
+  const o = await execFileAsync('curl',
+    ['-s', '-m', String(secs), '-X', 'POST', 'https://api.osv.dev/v1/query', '-H', 'Content-Type: application/json', '-d', body],
+    (secs + 2) * 1000);
+  if (!o) return null;
+  try { return splitIds(idsOf(JSON.parse(o || '{}').vulns)); } catch { return null; }
+}
+
+// One request for every package instead of N. OSV's querybatch returns results in the
+// same order as the queries and carries only advisory IDs, which is all this file reads.
+// Returns null on ANY shape surprise so the caller falls back to per-package queries
+// rather than trusting a misaligned array — getting this wrong would attribute one
+// package's malware advisory to another.
+async function osvBatch(queries) {
+  const secs = Math.max(1, Math.min(10, Math.floor(budgetLeft() / 1000)));
+  const body = JSON.stringify({
+    queries: queries.map((q) => ({ version: q.version, package: { name: q.name, ecosystem: 'npm' } })),
+  });
+  const o = await execFileAsync('curl',
+    ['-s', '-m', String(secs), '-X', 'POST', 'https://api.osv.dev/v1/querybatch', '-H', 'Content-Type: application/json', '-d', body],
+    (secs + 2) * 1000);
+  if (!o) return null;
   try {
-    const body = JSON.stringify({ version, package: { name, ecosystem: 'npm' } });
-    const o = execFileSync('curl', ['-s', '-m', '8', '-X', 'POST', 'https://api.osv.dev/v1/query', '-H', 'Content-Type: application/json', '-d', body], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000 });
-    const ids = (JSON.parse(o || '{}').vulns || []).map((v) => (v && v.id) || '').filter(Boolean);
-    return { mal: ids.filter((i) => i.startsWith('MAL-')), other: ids.filter((i) => !i.startsWith('MAL-')) };
+    const res = JSON.parse(o).results;
+    if (!Array.isArray(res) || res.length !== queries.length) return null;
+    return res.map((r) => splitIds(idsOf(r && r.vulns)));
   } catch { return null; }
 }
 
-function checkPackages(specs) {
+async function checkPackages(specs) {
   const seen = new Set();
+  const pending = [];
+
+  // Typosquat screening is local and free, so every spec clears it before any network
+  // work happens. That ordering is deliberate and measurable: a squat verdict lands in
+  // ~320ms without a single request, while a real package costs seconds.
   for (const raw of specs) {
     const spec = cleanTok(raw);
     if (!spec || seen.has(spec)) continue;
@@ -1432,15 +1582,31 @@ function checkPackages(specs) {
         continue;
       }
     }
+    pending.push({ name, version });
+  }
+  if (!pending.length) return;
 
-    const times = fetchTimes(name);
+  // Packages the budget never reached. Unscreened is NOT the same as allowed — this is
+  // the whole point of the rewrite, so these become a block at the end.
+  const unverified = [];
+
+  // ---- phase 1: release times, concurrently --------------------------------
+  const timesList = await pool(pending, POOL_SIZE,
+    (p) => (budgetLeft() > 1500 ? fetchTimes(p.name) : undefined));
+
+  // ---- phase 2: which version would actually install (pure, no network) ----
+  const queries = [];
+  pending.forEach((p, i) => {
+    const { name, version } = p;
+    const times = timesList[i];
+    if (times === undefined) { unverified.push(name); return; }
     if (!times) {
       // Fail-open is deliberate — a registry outage must not wedge the machine. But
       // failing open SILENTLY meant that with the network down, a known-malware install
       // produced no output at all: no block, and nothing in the log to notice later.
       // Soft-mode heredoc findings are noted; this deserves the same.
       note(`registry lookup for "${name}" failed — age and OSV malware checks were SKIPPED for it. Typosquat screening still applied. If the network is down, treat this install as unverified.`);
-      continue;
+      return;
     }
 
     let judge = null;
@@ -1454,7 +1620,7 @@ function checkPackages(specs) {
       }
       judge = newest;
     }
-    if (!judge || !times[judge]) continue;
+    if (!judge || !times[judge]) return;
 
     let target = judge, rewrite = null;
     const ageMs = Date.now() - Date.parse(times[judge]);
@@ -1463,37 +1629,68 @@ function checkPackages(specs) {
       if (aged) { target = aged; rewrite = `${name}@${aged}`; }
       else {
         block(`no version of "${name}" is older than the ${minAgeDays}-day release-age floor — the package itself is brand new, which is the strongest typosquat/slopsquat signal. If it is genuinely trusted, break-glass is human-only: a human relaunches with SAFE_INSTALL_MIN_AGE_DAYS=0 or installs manually in their own terminal.`);
-        continue;
+        return;
       }
     }
+    queries.push({ name, version: target, rewrite });
+  });
 
-    const osv = osvAdvisories(name, target);
-    if (osv && osv.mal.length) {
-      block(`"${name}" version ${target} carries known-MALWARE advisories per OSV.dev (${osv.mal.slice(0, 3).join(', ')}). Do NOT install any version, and do NOT try another registry or a similar name. There is no agent-side override: only a human, installing manually in their own terminal, can accept this risk.`);
-      continue;
+  // ---- phase 3: OSV, batched -----------------------------------------------
+  if (queries.length) {
+    let results = null;
+    if (budgetLeft() > 1500) {
+      results = await osvBatch(queries);
+      if (!results) {
+        results = await pool(queries, POOL_SIZE,
+          (q) => (budgetLeft() > 1200 ? osvOne(q.name, q.version) : undefined));
+      }
     }
-    if (rewrite) {
-      block(`release-age floor (${minAgeDays}d): the version of "${name}" that would install is too fresh to trust yet. A compromised release is usually caught during this soak window, so install the newest sufficiently-aged version instead — re-run pinned as \`${rewrite}\`. (Break-glass is human-only: a human relaunches with SAFE_INSTALL_MIN_AGE_DAYS=0, or installs manually in their own terminal.)`);
-      continue;
-    }
-    if (osv && osv.other.length) {
-      note(`${name}@${target} has ${osv.other.length} known non-malware advisories (${osv.other.slice(0, 3).join(', ')}) — informational only.`);
-    }
+    queries.forEach((q, i) => {
+      const osv = results ? results[i] : undefined;
+      if (osv === undefined) { unverified.push(q.name); return; }   // never looked
+      // `null` means we looked and the lookup failed. That stays fail-open, as before,
+      // but the age verdict below still applies.
+      if (osv && osv.mal.length) {
+        block(`"${q.name}" version ${q.version} carries known-MALWARE advisories per OSV.dev (${osv.mal.slice(0, 3).join(', ')}). Do NOT install any version, and do NOT try another registry or a similar name. There is no agent-side override: only a human, installing manually in their own terminal, can accept this risk.`);
+        return;
+      }
+      if (q.rewrite) {
+        block(`release-age floor (${minAgeDays}d): the version of "${q.name}" that would install is too fresh to trust yet. A compromised release is usually caught during this soak window, so install the newest sufficiently-aged version instead — re-run pinned as \`${q.rewrite}\`. (Break-glass is human-only: a human relaunches with SAFE_INSTALL_MIN_AGE_DAYS=0, or installs manually in their own terminal.)`);
+        return;
+      }
+      if (osv === null) {
+        note(`OSV lookup for "${q.name}" failed — the known-malware check was SKIPPED for it. Typosquat and release-age screening still applied.`);
+        return;
+      }
+      if (osv.other.length) {
+        note(`${q.name}@${q.version} has ${osv.other.length} known non-malware advisories (${osv.other.slice(0, 3).join(', ')}) — informational only.`);
+      }
+    });
+  }
+
+  if (unverified.length) {
+    const shown = unverified.slice(0, 5).join(', ');
+    const budgetText = BUDGET_MS >= 1000 ? `${Math.round(BUDGET_MS / 1000)}s` : `${BUDGET_MS}ms`;
+    block(`the guard's ${budgetText} verification budget ran out before ${unverified.length} package(s) could be screened (${shown}${unverified.length > 5 ? ', …' : ''}) — no release-age or known-malware check completed for them, so they are UNVERIFIED rather than approved. This is not a judgement on the packages: install them in smaller batches so each one gets screened, or put them in package.json and run \`sfw npm ci\` from the lockfile.`);
   }
 }
 
 // ===========================================================================
 // 7. RUN
 // ===========================================================================
-try {
-  analyzeCommand(rawCmd, 0, {});
-  // Shell-native carriers are scanned over the WHOLE command rather than per stage: a
-  // function body and its invocation, or an assignment and its dereference, are
-  // different statements, so no single stage ever sees both halves.
-  analyzeShellCarriers(rawCmd, 0);
-  if (!out.some((l) => l.startsWith('BLOCK'))) checkPackages(npmSpecs);
-} catch {
-  process.exit(1);                                 // fail-open on internal error
-}
-if (out.length) process.stdout.write(out.join('\n') + '\n');
-process.exit(0);
+// The package checks are async (concurrent lookups under a budget), so the run block is
+// too. Everything before them is pure parsing and stays synchronous.
+(async () => {
+  try {
+    analyzeCommand(rawCmd, 0, {});
+    // Shell-native carriers are scanned over the WHOLE command rather than per stage: a
+    // function body and its invocation, or an assignment and its dereference, are
+    // different statements, so no single stage ever sees both halves.
+    analyzeShellCarriers(rawCmd, 0);
+    if (!out.some((l) => l.startsWith('BLOCK'))) await checkPackages(npmSpecs);
+  } catch {
+    process.exit(1);                               // fail-open on internal error
+  }
+  if (out.length) process.stdout.write(out.join('\n') + '\n');
+  process.exit(0);
+})();

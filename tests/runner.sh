@@ -37,6 +37,31 @@ t() {  # $1 name  $2 expected (allow|block)  $3 needs-network (0|1)  $4 command
   fi
 }
 
+tenv() {  # $1 name  $2 expected  $3 needs-network  $4 env assignments  $5 command
+  # Same as t(), but runs the guard with extra environment. Needed because two things
+  # this suite must cover are tunables read from the hook's OWN environment rather than
+  # from the command: the release-age floor (which had NO coverage before round 5 — the
+  # one case with "age" in its name actually blocks on typosquat) and the verification
+  # budget (whose exhaustion must BLOCK, since it used to let the hook be killed and the
+  # tool call proceed as though no hook existed).
+  local name="$1" expect="$2" net="$3" envs="$4" c="$5" out rc verdict
+  if [ "$FAST" = "1" ] && [ "$net" = "1" ]; then
+    skip=$((skip+1)); printf 'SKIP  (net)          %s\n' "$name"; return
+  fi
+  # shellcheck disable=SC2086  # word splitting on $envs is the point
+  out="$(jq -n --arg c "$c" '{tool_input:{command:$c}}' | env $envs bash "$GUARD" 2>&1)"
+  rc=$?
+  verdict="allow"; [ "$rc" -eq 2 ] && verdict="block"
+  if [ "$verdict" = "$expect" ]; then
+    pass=$((pass+1)); printf 'PASS  [%-5s]        %s\n' "$expect" "$name"
+  else
+    fail=$((fail+1))
+    failures="${failures}  - ${name} (expected ${expect}, got ${verdict})"$'\n'
+    printf 'FAIL  [%-5s->%-5s] %s\n' "$expect" "$verdict" "$name"
+    [ -n "$out" ] && printf '%s\n' "$out" | sed 's/^/        | /'
+  fi
+}
+
 # =====================================================================
 # MUST BLOCK — bare installs (Tier-2 sfw routing)
 # =====================================================================
@@ -477,6 +502,68 @@ t "[RT4] FP git status skips"        allow 0 'git status'
 t "[RT4] FP ls skips"                allow 0 'ls -la'
 t "[RT4] FP cat data (at substring)" allow 0 'cat data.txt'
 t "[RT4] FP generate (at substring)" allow 0 'npm run generate-types'
+
+# =====================================================================
+# ROUND 5 — independent audit. One stray token, one flag form, one encoding, one depth
+# constant, and a timeout that failed open. Narrow findings, but the first was a
+# complete bypass of every layer.
+# =====================================================================
+# F-1: `--` before the subcommand. npm skips it and keeps parsing; subcommandOf read it
+# as "there is no subcommand" and allowed the lot. Confirmed live: `npm -- install …`
+# passed the user hook, the root-owned managed hook, AND both deny-lists (whose rules
+# are literal prefixes, so `Bash(npm install:*)` never matched the string).
+t "[RT5] npm -- install"             block 0 'npm -- install left-pad'
+t "[RT5] npm -- ci"                  block 0 'npm -- ci'
+t "[RT5] npm -- i shorthand"         block 0 'npm -- i left-pad'
+t "[RT5] pnpm -- add"                block 0 'pnpm -- add left-pad'
+t "[RT5] yarn -- add"                block 0 'yarn -- add foo'
+t "[RT5] sfw npm -- install squat"   block 0 'sfw npm -- install expresss'
+# the sibling half: a bare `--` in HEAD position left `--` as the command
+t "[RT5] sfw -- npm install squat"   block 0 'sfw -- npm install expresss'
+
+# F-1b: `--` is transparent, NOT a wildcard. These are everyday commands.
+t "[RT5] FP npm run test -- -t"      allow 0 'npm run test -- -t "npm install guard"'
+t "[RT5] FP npm run build -- flags"  allow 0 'npm run build -- --watch --mode=dev'
+t "[RT5] FP cargo run -- install"    allow 0 'cargo run -- install'
+
+# F-2: tmux/screen recursed only into args CONTAINING WHITESPACE, so an unquoted token
+# run was invisible. `screen` was already in the emitted vocabulary, so the fast path
+# dutifully handed these over to a parser that had no handler for them.
+t "[RT5] screen -dm install"         block 0 'screen -dm npm install evil'
+t "[RT5] screen -d -m install"       block 0 'screen -d -m npm install evil'
+t "[RT5] screen -dm -S name"         block 0 'screen -dm -S s1 npm install evil'
+t "[RT5] screen -dmS clustered"      block 0 'screen -dmS s2 sfw npm install expresss'
+t "[RT5] tmux new-session unquoted"  block 0 'tmux new-session -d npm install evil'
+t "[RT5] tmux global flag then sub"  block 0 'tmux -f /dev/null new-session -d npm install evil'
+
+# F-2b: session names and targets are arguments, not commands.
+t "[RT5] FP screen -ls"              allow 0 'screen -ls'
+t "[RT5] FP screen -S named"         allow 0 'screen -S work'
+t "[RT5] FP screen -r resume"        allow 0 'screen -r 12345'
+t "[RT5] FP tmux attach -t"          allow 0 'tmux attach -t mysession'
+t "[RT5] FP tmux new -s"             allow 0 'tmux new -s work'
+t "[RT5] FP tmux runs npm script"    allow 0 'tmux new-session -d npm run dev'
+
+# F-3: the fast path matches PLAINTEXT while the checker DECODES ANSI-C quoting, so a
+# manager name spelled in \x escapes skipped the parser entirely. Third instance of
+# "parser correct, never invoked" — reached by encoding rather than a missing token.
+t "[RT5] ANSI-C npm head position"   block 0 "\$'\\x6e\\x70\\x6d' install left-pad"
+t "[RT5] ANSI-C pip head position"   block 0 "\$'\\x70\\x69\\x70' install requests"
+
+# F-4: the recursion boundary returned SILENTLY, so nine levels of nesting carried an
+# install through with nothing written to the log.
+t "[RT5] depth-9 nested subs"        block 0 '$(:;$(:;$(:;$(:;$(:;$(:;$(:;$(:;$(npm install evil)))))))))'
+
+# F-5: the release-age floor had NO coverage. Forcing the floor absurdly high makes a
+# stable, popular package fail it, which exercises the real code path deterministically.
+tenv "[RT5] age floor blocks"        block 1 'SAFE_INSTALL_MIN_AGE_DAYS=100000' 'sfw npm install express'
+tenv "[RT5] age floor off allows"    allow 1 'SAFE_INSTALL_MIN_AGE_DAYS=0'      'sfw npm install express'
+
+# F-6: the 20s hook timeout used to KILL the hook on wide installs, and Claude Code then
+# proceeds as if no hook existed — typosquat, age and malware screening all silently
+# gone, on the very shape the block message recommends. Exhausting the budget must now
+# produce a verdict. No network: the budget is gone before any request is made.
+tenv "[RT5] budget exhausted blocks" block 0 'SAFE_INSTALL_BUDGET_MS=1' 'sfw npm install express lodash react'
 
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skip"
 if [ "$fail" -gt 0 ]; then
