@@ -1,0 +1,1406 @@
+#!/usr/bin/env node
+/*
+ * safe-install-check.js
+ * The brain of the safe-install guard. Called by safe-install-guard.sh with the full
+ * shell command string; prints a verdict for the hook to act on.
+ *
+ * WHY THIS IS A PARSER AND NOT A PILE OF REGEXES
+ * ---------------------------------------------
+ * An earlier version matched install patterns ANYWHERE in the command string. That is
+ * wrong in both directions, and adversarial review proved both:
+ *   - too weak:   `(cd api && npm ci)` and `bash -c "npm ci"` slipped past, because
+ *                 the trailing boundary did not include `)` or a quote.
+ *   - too strong: `npm test -- -t "npm install guard"`, `rg "npm install" docs/`,
+ *                 `git commit -m "...npm install..."` and `which yarn` all blocked,
+ *                 because the words appeared SOMEWHERE.
+ * Both have the same root cause: position was never considered. So this file lexes the
+ * command the way a shell would, splits it into pipelines and stages, unwraps the
+ * things that run other commands (bash -c, ssh, eval, subshells, substitutions), and
+ * only then asks "is the program running HERE a package manager doing an install?".
+ *
+ * A second adversarial round against the parser found — and this version fixes — line
+ * continuations (`cmd && \` newline `npm ci`), one-line shell compounds (`if …; then
+ * npm ci; fi`), redirections eaten as arguments (`curl … | bash > log` disabled the
+ * RCE check), `$'…'` quoting, `case` statements, `eval "npm install x"`, wrapper words
+ * (timeout/xargs/corepack/su/find -exec), per-manager flag arity (`pnpm -r add X`,
+ * `pnpm add -w X`), `-v` meaning verbose rather than version, yarn workspace/global
+ * forms, and fetchers beyond curl/wget.
+ *
+ * Verdict lines on stdout (the shell hook blocks on the first BLOCK):
+ *   BLOCK\t<reason>          hard block; reason is shown to the agent
+ *   NOTE\t<info>             logged only, never blocks
+ * No output = allow.
+ *
+ * Exit codes: 0 = processed. 1 = internal error -> hook treats as ALLOW (fail-open on
+ * ambiguity, so this never wedges unrelated Bash calls; the static deny-list in
+ * settings.json is the backstop).
+ *
+ * Privacy: prints package names, versions and advisory IDs only. Never registry
+ * payloads, tokens, env values, or file contents.
+ */
+'use strict';
+
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const minAgeDays = Number(process.argv[2] || '7');
+const rawCmd = process.argv[3] || '';
+const MIN_AGE_MS = minAgeDays * 24 * 60 * 60 * 1000;
+if (!rawCmd || !Number.isFinite(minAgeDays)) process.exit(1);
+
+// Human-only break-glass: read from THIS process's environment (inherited from the
+// hook, i.e. the environment `claude` itself was launched with). Never parsed from the
+// command string, so an agent cannot self-grant by prefixing an env assignment.
+const TYPO_BYPASS = process.env.SAFE_INSTALL_ALLOW_TYPOSQUAT === '1';
+
+// `sfw` in head position is treated as proof the install routed through Socket Firewall.
+// That is a LEXICAL token, not evidence the real binary ran: `alias sfw=`, `sfw(){ "$@"; }`
+// and `sfw=` all satisfy it while Socket Firewall never executes. An agent that has just
+// been told "re-run prefixed with sfw" is being actively steered toward writing that
+// token, so this is the most reachable forgery in the file. If any shadowing form appears
+// anywhere in the command, the token stops counting as routing.
+const SFW_SHADOWED = /(^|[;&|(]|\s)(alias\s+sfw\s*=|(function\s+)?sfw\s*\(\s*\)|function\s+sfw\b|sfw\s*=)/.test(rawCmd);
+
+const out = [];
+const seenMsg = new Set();
+// Soft mode: findings inside a heredoc body whose consumer does not obviously execute
+// stdin are LOGGED, never blocked. Before heredoc bodies were skipped, every body line
+// was parsed as a statement, so this checker "covered" `make -f - <<EOF` and friends by
+// accident. Skipping bodies is right (it kills 14 false positives) but must not silently
+// drop that signal, and the set of programs that exec stdin cannot be enumerated closed.
+let softDepth = 0;
+const block = (m) => {
+  if (softDepth > 0) { note(`heredoc body destined for a command that may execute stdin: ${m}`); return; }
+  if (!seenMsg.has('B' + m)) { seenMsg.add('B' + m); out.push(`BLOCK\t${m}`); }
+};
+const note = (m) => { if (!seenMsg.has('N' + m)) { seenMsg.add('N' + m); out.push(`NOTE\t${m}`); } };
+
+// ===========================================================================
+// 1. LEXER
+// ===========================================================================
+// Substitutions are replaced in-token by a sentinel so we know WHERE they sat
+// (`python3 <(curl…)` executes the substitution; `node app.js "$(curl…)"` does not).
+const SUB_OPEN = '\u0000S';
+const SUB_CLOSE = '\u0000';
+const subRegistry = [];
+const subToken = (inner) => { subRegistry.push(inner); return SUB_OPEN + (subRegistry.length - 1) + SUB_CLOSE; };
+const subsIn = (tok) => {
+  const ids = [];
+  const re = /\u0000S(\d+)\u0000/g;
+  let m;
+  while ((m = re.exec(String(tok)))) ids.push(Number(m[1]));
+  return ids;
+};
+const isPureSub = (tok) => /^\u0000S\d+\u0000$/.test(String(tok));
+const cleanTok = (tok) => String(tok).replace(/\u0000S\d+\u0000/g, '');
+
+const REDIR_OPS = /^(\d*)(>>|>&|>\||<>|<<<|<<|>|<)$/;
+
+// Scan a bracketed region, honouring quotes. Module scope because both the lexer and
+// the here-document body scanner need it.
+function readBalancedAt(src, i, open, close) {
+  let depth = 1, j = i, inner = '';
+  while (j < src.length && depth > 0) {
+    const c = src[j];
+    if (c === '\\') { inner += c + (src[j + 1] || ''); j += 2; continue; }
+    if (c === "'" || c === '"') {
+      const q = c; inner += c; j++;
+      while (j < src.length && src[j] !== q) {
+        if (src[j] === '\\' && q === '"') { inner += src[j] + (src[j + 1] || ''); j += 2; continue; }
+        inner += src[j]; j++;
+      }
+      inner += src[j] || ''; j++; continue;
+    }
+    if (c === open && open !== ' ') { depth++; inner += c; j++; continue; }
+    if (c === close) { depth--; if (depth === 0) { j++; break; } inner += c; j++; continue; }
+    inner += c; j++;
+  }
+  return [inner, j];
+}
+
+// ---- here-documents -------------------------------------------------------
+// A heredoc BODY is data the shell hands to a command on stdin, not a list of
+// commands. The lexer must therefore skip from the introducer's line-end to the
+// closing delimiter line, or every body line gets split at \n like a statement and a
+// body line that merely OPENS with a manager name blocks a command that installs
+// nothing (`cat <<'EOF' > notes.md` / `npm install x` / `EOF`).
+//
+// Parse an introducer at `i`, where src[i] === '<' && src[i+1] === '<'. Returns
+// {delim, quoted, strip, next} or null when no delimiter word follows.
+function readHeredocOp(src, i) {
+  let j = i + 2;
+  let strip = 'none';
+  if (src[j] === '-') { strip = 'tabs'; j++; }        // <<-  strips leading TABS only
+  else if (src[j] === '~') { strip = 'ws'; j++; }     // <<~  strips leading whitespace
+  while (src[j] === ' ' || src[j] === '\t') j++;      // `<< EOF` is legal
+  let delim = '', quoted = false, saw = false;
+  while (j < src.length && !/[\s;&|<>()]/.test(src[j])) {
+    const ch = src[j];
+    // ANY quoting or escaping anywhere in the word makes the delimiter "quoted",
+    // which is what turns expansion OFF inside the body.
+    if (ch === "'") { quoted = true; saw = true; j++; while (j < src.length && src[j] !== "'") { delim += src[j]; j++; } j++; continue; }
+    if (ch === '"') {
+      quoted = true; saw = true; j++;
+      while (j < src.length && src[j] !== '"') { if (src[j] === '\\') { delim += src[j + 1] || ''; j += 2; continue; } delim += src[j]; j++; }
+      j++; continue;
+    }
+    if (ch === '\\') { quoted = true; saw = true; delim += src[j + 1] || ''; j += 2; continue; }
+    delim += ch; saw = true; j++;
+  }
+  return saw ? { delim, quoted, strip, next: j } : null;
+}
+
+// Expansions inside an UNQUOTED heredoc body are live: a body line `$(npm install x)`
+// really runs the install even though the surrounding text is inert. A quoted
+// delimiter (<<'EOF') disables expansion, so those bodies yield nothing.
+function heredocSubs(body) {
+  const found = [];
+  let i = 0;
+  while (i < body.length) {
+    const c = body[i];
+    if (c === '\\') { i += 2; continue; }                     // \$ and \` stay literal
+    if (c === '$' && body[i + 1] === '(' && body[i + 2] !== '(') {
+      const [inner, j] = readBalancedAt(body, i + 2, '(', ')'); found.push(inner); i = j; continue;
+    }
+    if (c === '`') { const [inner, j] = readBalancedAt(body, i + 1, ' ', '`'); found.push(inner); i = j; continue; }
+    i++;
+  }
+  return found;
+}
+
+// Lex one command string into stages separated by | (pipeline) — statement splitting
+// happens in splitStatements() before this is called.
+function lexStage(src) {
+  const tokens = [];
+  const subshells = [];
+  const redirectSubs = [];       // substitutions that feed stdin via `< <(...)`
+  const heredocs = [];           // here-STRINGS found here; here-DOCs are added by
+                                 // splitStatements, which owns the multi-line scan
+  let readsStdinRedirect = false;
+  let cur = '';
+  let has = false;
+
+  const push = () => { if (has) { tokens.push(cur); cur = ''; has = false; } };
+
+  const readBalanced = (i, open, close) => readBalancedAt(src, i, open, close);
+
+  let i = 0;
+  while (i < src.length) {
+    const c = src[i];
+
+    // Line continuation: the shell splices `\`+newline out entirely. It must NOT
+    // become a token, or the continued command is hidden from every check below.
+    if (c === '\\' && src[i + 1] === '\n') { i += 2; continue; }
+    if (c === '\\' && src[i + 1] === '\r' && src[i + 2] === '\n') { i += 3; continue; }
+    if (c === '\\') { cur += src[i + 1] || ''; has = true; i += 2; continue; }
+
+    // $'...' ANSI-C quoting: contents are literal (after escape processing).
+    if (c === '$' && src[i + 1] === "'") {
+      i += 2;
+      while (i < src.length && src[i] !== "'") {
+        if (src[i] === '\\') { const n = src[i + 1]; cur += n === 'n' ? '\n' : n === 't' ? '\t' : (n || ''); i += 2; continue; }
+        cur += src[i]; i++;
+      }
+      i++; has = true; continue;
+    }
+
+    if (c === "'") {                                   // single quotes: literal
+      i++;
+      while (i < src.length && src[i] !== "'") { cur += src[i]; i++; }
+      i++; has = true; continue;
+    }
+
+    if (c === '"') {                                   // double quotes: substitutions live
+      i++;
+      while (i < src.length && src[i] !== '"') {
+        if (src[i] === '\\' && src[i + 1] === '\n') { i += 2; continue; }   // continuation
+        if (src[i] === '\\') { cur += src[i + 1] || ''; i += 2; continue; }
+        if (src[i] === '$' && src[i + 1] === '(') { const [inner, j] = readBalanced(i + 2, '(', ')'); cur += subToken(inner); i = j; continue; }
+        if (src[i] === '`') { const [inner, j] = readBalanced(i + 1, ' ', '`'); cur += subToken(inner); i = j; continue; }
+        cur += src[i]; i++;
+      }
+      i++; has = true; continue;
+    }
+
+    if (c === '$' && src[i + 1] === '(') { const [inner, j] = readBalanced(i + 2, '(', ')'); cur += subToken(inner); i = j; has = true; continue; }
+    if (c === '`') { const [inner, j] = readBalanced(i + 1, ' ', '`'); cur += subToken(inner); i = j; has = true; continue; }
+    if ((c === '<' || c === '>') && src[i + 1] === '(') {
+      const [inner, j] = readBalanced(i + 2, '(', ')');
+      cur += subToken(inner); i = j; has = true; continue;
+    }
+
+    if (c === '(') { push(); const [inner, j] = readBalanced(i + 1, '(', ')'); subshells.push(inner); i = j; continue; }
+    if (c === ')' || c === '}' ) { push(); i++; continue; }
+    if (c === '{' && (i === 0 || /\s/.test(src[i - 1])) && /\s/.test(src[i + 1] || ' ')) { push(); i++; continue; }
+
+    // Redirections: an operator plus its target are NOT command arguments. Dropping
+    // them here is what keeps `curl … | bash > log` from looking like `bash <script>`.
+    if (c === '>' || c === '<' || (/\d/.test(c) && /^\d+[<>]/.test(src.slice(i)))) {
+      push();
+      let op = '';
+      while (i < src.length && /[\d<>&|]/.test(src[i])) { op += src[i]; i++; }
+      if (REDIR_OPS.test(op) || /^\d*[<>]&?\d*$/.test(op)) {
+        while (i < src.length && (src[i] === ' ' || src[i] === '\t')) i++;
+        // Capture the target (may be quoted, or a process substitution). Quote-aware
+        // because a here-string's operand is usually quoted and usually contains
+        // spaces: without this, `bash <<< "npm install evil"` leaked `install` and
+        // `evil"` back out as ARGUMENTS of bash, which made bash look like it was
+        // running a script file and silenced every stdin-as-code check.
+        let tgt = '', tHas = false;
+        while (i < src.length && !/[\s|;&]/.test(src[i])) {
+          if (src[i] === "'") { i++; while (i < src.length && src[i] !== "'") { tgt += src[i]; i++; } i++; tHas = true; continue; }
+          if (src[i] === '"') {
+            i++;
+            while (i < src.length && src[i] !== '"') {
+              if (src[i] === '\\') { tgt += src[i + 1] || ''; i += 2; continue; }
+              if (src[i] === '$' && src[i + 1] === '(') { const [inner, j] = readBalanced(i + 2, '(', ')'); tgt += subToken(inner); i = j; continue; }
+              if (src[i] === '`') { const [inner, j] = readBalanced(i + 1, ' ', '`'); tgt += subToken(inner); i = j; continue; }
+              tgt += src[i]; i++;
+            }
+            i++; tHas = true; continue;
+          }
+          if (src[i] === '<' && src[i + 1] === '(') { const [inner, j] = readBalanced(i + 2, '(', ')'); tgt += subToken(inner); i = j; tHas = true; continue; }
+          if (src[i] === '$' && src[i + 1] === '(') { const [inner, j] = readBalanced(i + 2, '(', ')'); tgt += subToken(inner); i = j; tHas = true; continue; }
+          tgt += src[i]; i++; tHas = true;
+        }
+        if (op.includes('<')) {
+          readsStdinRedirect = true;
+          if (tHas) redirectSubs.push(...subsIn(tgt));
+          if (/\/dev\/stdin/.test(cleanTok(tgt))) readsStdinRedirect = true;
+          // `<<<` is a here-STRING, not a heredoc: its operand is one word on THIS
+          // line and there is no body to skip. The operand is DATA for the consuming
+          // command — unless that command reads stdin as code (`bash <<< "npm
+          // install x"`), which analyzeStage decides with the same readsStdin test it
+          // already applies to `curl … | bash`. Substitutions inside it are handled
+          // by redirectSubs, so `subs` stays empty here.
+          if (op.endsWith('<<<') && tHas) heredocs.push({ body: cleanTok(tgt), subs: [], hereString: true });
+        }
+        continue;
+      }
+      cur += op; has = true; continue;
+    }
+
+    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') { push(); i++; continue; }
+
+    cur += c; has = true; i++;
+  }
+  push();
+  return { tokens, subshells, redirectSubs, readsStdinRedirect, heredocs };
+}
+
+// Split a command string into statements, each a list of pipeline stages.
+function splitStatements(cmd) {
+  const statements = [];
+  let stages = [];
+  let depth = 0, arith = 0, i = 0, last = 0;
+
+  // Here-documents introduced on the line currently being scanned. Their bodies all
+  // begin after that line's newline, in the order the introducers appeared, so this
+  // is a FIFO: `cmd <<A <<B` reads A's body first, then B's.
+  let pending = [];
+  let lineHeredocs = [];          // bodies collected for the line that just ended
+  let lineStart = 0;              // index into `statements` where that line began
+  let inComment = false;          // a `#` word disarms heredoc detection to end of line
+
+  const flushPiece = (end, sep) => {
+    const piece = cmd.slice(last, end);
+    if (piece.trim()) stages.push(lexStage(piece));
+    if (sep !== '|' && sep !== '|&') {
+      if (stages.length) {
+        // A here-string belongs to one stage but is the whole pipeline's stdin
+        // source: in `cat <<< "npm install x" | bash` the string reaches bash. Share
+        // it across the pipeline and let each stage decide if it is code.
+        if (stages.length > 1) {
+          const all = stages.reduce((acc, s) => acc.concat(s.heredocs), []);
+          if (all.length) for (const s of stages) s.heredocs = all;
+        }
+        statements.push(stages);
+      }
+      stages = [];
+    }
+  };
+
+  // Consume the bodies of every heredoc introduced on the line that just ended, and
+  // return the offset just past the last terminator line.
+  const consumeBodies = (pos, collect) => {
+    while (pending.length) {
+      const h = pending.shift();
+      let body = '';
+      while (pos < cmd.length) {
+        const nl = cmd.indexOf('\n', pos);
+        const lineEnd = nl === -1 ? cmd.length : nl;
+        const line = cmd.slice(pos, lineEnd);
+        pos = nl === -1 ? cmd.length : nl + 1;
+        let cand = line.replace(/\r$/, '');
+        if (h.strip === 'tabs') cand = cand.replace(/^\t+/, '');
+        else if (h.strip === 'ws') cand = cand.replace(/^[ \t]+/, '');
+        if (cand === h.delim) { h.terminated = true; break; }
+        body += line + '\n';
+      }
+      // An UNTERMINATED heredoc swallows the rest of the input: bash warns and runs
+      // the command with whatever it got, so consuming to EOF matches what executes.
+      h.body = body;
+      h.subs = h.quoted ? [] : heredocSubs(body);
+      if (collect) lineHeredocs.push(h);
+    }
+    return pos;
+  };
+
+  while (i < cmd.length) {
+    const c = cmd[i];
+    if (c === '\\') { i += 2; continue; }
+    if (c === "'") { i++; while (i < cmd.length && cmd[i] !== "'") i++; i++; continue; }
+    if (c === '"') { i++; while (i < cmd.length && cmd[i] !== '"') { if (cmd[i] === '\\') i++; i++; } i++; continue; }
+    if (c === '$' && cmd[i + 1] === "'") { i += 2; while (i < cmd.length && cmd[i] !== "'") { if (cmd[i] === '\\') i++; i++; } i++; continue; }
+    if (c === '`') { i++; while (i < cmd.length && cmd[i] !== '`') { if (cmd[i] === '\\') i++; i++; } i++; continue; }
+
+    // `$(( … ))` is arithmetic: a `<<` inside it is a left SHIFT, not a heredoc
+    // introducer. Track it so `echo $((1 << 2))` does not start swallowing lines.
+    if (c === '$' && cmd[i + 1] === '(' && cmd[i + 2] === '(') { arith++; depth += 2; i += 3; continue; }
+    if (arith > 0 && c === ')' && cmd[i + 1] === ')') { arith--; depth -= 2; i += 2; continue; }
+
+    if ((c === '$' || c === '<' || c === '>') && cmd[i + 1] === '(') { depth++; i += 2; continue; }
+
+    // `#` at a word boundary starts a comment, and bash reads no heredoc out of a
+    // commented line. Without this, `# cat <<EOF` would arm a delimiter that never
+    // closes and silently swallow every real command after it — the one way this
+    // whole mechanism could turn a BLOCK into an ALLOW. Scoped to heredoc detection
+    // only: statement splitting inside comments is left exactly as it was.
+    if (c === '#' && !inComment && (i === 0 || /[\s;&|(]/.test(cmd[i - 1]))) inComment = true;
+
+    // Here-document introducer. Placed AFTER the quote arms above, so a `<<EOF`
+    // inside a quoted string is never mistaken for one. `<<<` is excluded: it is a
+    // here-STRING whose operand sits on the same line, handled in lexStage.
+    if (arith === 0 && !inComment && c === '<' && cmd[i + 1] === '<' && cmd[i + 2] !== '<') {
+      const h = readHeredocOp(cmd, i);
+      if (h) { pending.push(h); i = h.next; continue; }
+    }
+
+    if (c === '(') { depth++; i++; continue; }
+    if (c === ')') {
+      // An unmatched `)` at depth 0 is a `case` pattern terminator, not a group
+      // close: `case $M in ci) npm ci ;; esac`. Treat it as a statement separator so
+      // the arm body lands in command position. (A real subshell's `)` arrives with
+      // depth > 0 and just closes the group.) Clamping also stops depth going
+      // negative, which would make every later `;` invisible.
+      if (depth === 0) { flushPiece(i, ';'); i++; last = i; continue; }
+      depth--; i++; continue;
+    }
+
+    // Newline. This is where any heredoc bodies for the line just ended begin, so it
+    // has to be handled before the generic separator scan below and at EVERY depth:
+    // if a body were skipped only at depth 0, a heredoc inside `( … )` would leave a
+    // stale delimiter pending and the NEXT line's newline would start swallowing real
+    // commands — turning `npm ci` after the group into an ALLOW.
+    if (c === '\n') {
+      inComment = false;
+      // A line ending in a bare `|` continues the pipeline onto the next line — no
+      // backslash required. Closing the statement here severed the stages, so
+      // `curl … |` + newline + `bash` lost its upstream fetcher and stopped being
+      // recognised as curl-pipe-to-shell at all. The backslash form was covered; the
+      // bare form was not. Keeping the pipeline open also lets a heredoc body reach
+      // the downstream interpreter that actually executes it.
+      const pipelineOpen = stages.length > 0 && cmd.slice(last, i).trim() === '';
+      if (depth === 0 && !pipelineOpen) flushPiece(i, '\n');
+      i++;
+      // At depth > 0 the body text stays inside the piece and is re-parsed by the
+      // recursive splitStatements on the extracted subshell/substitution, which runs
+      // this same logic. Skipping the characters here only stops a `)` or `;` in the
+      // body from corrupting the depth counter.
+      if (pending.length) i = consumeBodies(i, depth === 0);
+      if (depth === 0) {
+        last = i;
+        if (lineHeredocs.length) {
+          // Attach to every stage of every statement on the owning line. Which simple
+          // command a heredoc binds to is not worth reconstructing: each stage
+          // decides for itself whether it reads stdin as CODE, and a stage that does
+          // not (cat, tee, git commit -F -) ignores the body entirely. `stages` is
+          // included so a still-open pipeline gets the body too.
+          for (const stg of stages) stg.heredocs = stg.heredocs.concat(lineHeredocs);
+          for (let s = lineStart; s < statements.length; s++) {
+            for (const stg of statements[s]) stg.heredocs = stg.heredocs.concat(lineHeredocs);
+          }
+          lineHeredocs = [];
+        }
+        if (!pipelineOpen) lineStart = statements.length;
+      }
+      continue;
+    }
+
+    if (depth === 0) {
+      let op = null;
+      for (const o of ['&&', '||', ';;', ';', '|&', '|', '&']) { if (cmd.startsWith(o, i)) { op = o; break; } }
+      if (op) {
+        // `2>&1` / `>&2`: the `&` belongs to the redirection, not a separator.
+        const prevCh = cmd[i - 1];
+        if (op === '&' && (prevCh === '>' || prevCh === '<')) { i += 1; continue; }
+        if (op === '&' && /[<>]\s*$/.test(cmd.slice(Math.max(0, i - 3), i))) { i += 1; continue; }
+        flushPiece(i, op === ';;' ? ';' : op);
+        i += op.length; last = i; continue;
+      }
+    }
+    i++;
+  }
+  flushPiece(cmd.length, ';');
+  if (stages.length) statements.push(stages);
+  return statements;
+}
+
+// ===========================================================================
+// 2. VOCABULARY
+// ===========================================================================
+const base = (t) => {
+  const clean = cleanTok(String(t));
+  const b = clean.split('/').filter(Boolean).pop() || clean;
+  return b.toLowerCase();
+};
+
+const PREFIX_WORDS = new Set(['sudo', 'doas', 'command', 'builtin', 'exec', 'nohup', 'time', 'nice', 'ionice', 'stdbuf', 'setsid', 'caffeinate', 'corepack', 'xargs', 'watch', 'chronic', 'proxychains', 'proxychains4']);
+const PREFIX_VALUE_FLAGS = new Set(['-u', '-n', '-g', '-U', '--user', '--group', '-I', '-P', '-L', '--max-procs', '--replace']);
+// Wrapper words that take a leading positional argument before the real command.
+const PREFIX_ONE_ARG = new Set(['timeout']);
+
+// Shell keywords / grouping tokens. When a compound statement is written on ONE line
+// (`if …; then npm ci; fi`), splitStatements cuts at `;` and the keyword lands in
+// command position, hiding the manager behind it.
+const SHELL_KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'fi', 'for', 'while', 'until', 'do', 'done', 'case', 'esac', 'select', 'function', 'in', '{', '}', '!', 'coproc']);
+
+// Programs that are not shells but still EXECUTE what arrives on stdin, so a heredoc
+// or here-string body handed to them is code. Deliberately short and deliberately not
+// claimed to be complete — the soft-mode fallback above covers whatever is missing.
+const STDIN_CODE = {
+  make: (a) => a.some((t, k) => (/^(-f|--file|--makefile)$/.test(t) && (a[k + 1] === '-' || a[k + 1] === '/dev/stdin'))
+    || /^--(file|makefile)=(-|\/dev\/stdin)$/.test(t)),
+  at: () => true,
+  batch: () => true,
+  ssh: () => true,                 // the remote login shell reads the body as a script
+};
+STDIN_CODE.gmake = STDIN_CODE.make;
+
+// Consumers that plainly treat stdin as bytes. Used ONLY to suppress the soft-mode
+// note — being wrong here costs a missing log line, never a missing block.
+const DATA_SINKS = new Set([
+  'cat', 'tee', 'git', 'psql', 'mysql', 'sqlite3', 'jq', 'yq', 'sort', 'uniq', 'grep',
+  'egrep', 'fgrep', 'rg', 'ag', 'wc', 'head', 'tail', 'less', 'more', 'column', 'tr',
+  'cut', 'paste', 'patch', 'diff', 'cmp', 'base64', 'gzip', 'gunzip', 'tar', 'sponge',
+  'pbcopy', 'mail', 'mailx', 'sendmail', 'sed', 'awk', 'tail', 'dd', 'split', 'fold',
+]);
+
+// Interpreter flags whose argument is a PROGRAM, not a file. `CODE_INTERPRETERS`
+// membership alone bought nothing: analyzeStage only ever inspected `-m pip`, so every
+// inline payload ran unexamined — including on perl and php, which were already in the
+// interpreter set. Note these must be handled inside this checker rather than left to
+// the sibling bash-anti-pattern-guard.sh, which is user-level only and can be disabled
+// wholesale by `disableAllHooks` in any project's settings.
+const INLINE_CODE_FLAGS = {
+  python: ['-c'], python2: ['-c'], python3: ['-c'],
+  node: ['-e', '--eval', '-p', '--print'], nodejs: ['-e', '--eval', '-p', '--print'],
+  ruby: ['-e'], perl: ['-e', '-E'], php: ['-r'], osascript: ['-e'],
+  deno: ['eval'], bun: ['-e', '--eval'],
+};
+// A fetch primitive AND an exec primitive in one inline program is fetch-and-run in any
+// language, even when no shell words ever appear.
+const FETCH_PRIM = /(urlopen|urlretrieve|requests\.(get|post)|http\.client|Net::HTTP|open-uri|file_get_contents|https?\.get|require\(['"]https?['"]\)|axios|node-fetch|\bfetch\s*\(|LWP|HTTParty|curl|wget)/i;
+const EXEC_PRIM = /(\bexec\b|\beval\b|\bsystem\b|subprocess|popen|spawnSync|\bspawn\b|execSync|execFile|child_process|Function\s*\(|do shell script|IO\.popen|Deno\.Command|Bun\.spawn)/i;
+
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'csh', 'tcsh', 'ash']);
+const CODE_INTERPRETERS = new Set(['python', 'python2', 'python3', 'node', 'nodejs', 'ruby', 'perl', 'php', 'osascript']);
+const INTERPRETERS = new Set([...SHELLS, ...CODE_INTERPRETERS]);
+const SOURCERS = new Set(['eval', 'source', '.']);
+const FETCHERS = new Set(['curl', 'wget', 'httpie', 'http', 'https', 'aria2c', 'fetch', 'gh', 'axel']);
+
+const NPM_LIKE = new Set(['npm', 'pnpm']);
+const NPM_INSTALL_SUBS = new Set([
+  'install', 'i', 'in', 'ins', 'inst', 'insta', 'instal', 'isntall', 'add',
+  'ci', 'clean-install', 'install-clean', 'ic', 'it', 'install-test',
+  'install-ci-test', 'cit', 'sit', 'update', 'up', 'upgrade', 'udpate', 'dedupe', 'ddp',
+]);
+const NPM_CREATE_SUBS = new Set(['create', 'init']);
+const YARN_INSTALL_SUBS = new Set(['add', 'install', 'upgrade', 'up', 'dedupe', 'import']);
+const BUN_SUBS = new Set(['install', 'i', 'add', 'update', 'upgrade', 'x', 'create']);
+
+// Flag arity is per-manager: pnpm's -w/-r are booleans, npm's -w takes a value.
+const VALUE_FLAGS_COMMON = ['--prefix', '-C', '--dir', '--cwd', '--loglevel', '--registry', '--tag', '--scope', '--userconfig', '--globalconfig', '--cache', '--config', '--directory', '--project'];
+const VALUE_FLAGS = {
+  npm: new Set([...VALUE_FLAGS_COMMON, '-w', '--workspace']),
+  pnpm: new Set([...VALUE_FLAGS_COMMON, '--filter', '-F', '--workspace-root']),
+  yarn: new Set([...VALUE_FLAGS_COMMON]),
+  uv: new Set([...VALUE_FLAGS_COMMON, '--with-requirements', '--python', '-p']),
+  default: new Set(VALUE_FLAGS_COMMON),
+};
+const valueFlagsFor = (mgr) => VALUE_FLAGS[mgr] || VALUE_FLAGS.default;
+
+// ===========================================================================
+// 3. STAGE HELPERS
+// ===========================================================================
+function stripPrefixes(tokens) {
+  let k = 0;
+  let guard = 0;
+  while (k < tokens.length && guard++ < 200) {
+    const t = cleanTok(tokens[k]);
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) { k++; continue; }
+    const b = base(tokens[k]);
+    if (SHELL_KEYWORDS.has(b)) { k++; continue; }
+    if (b === 'env') {
+      k++;
+      while (k < tokens.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(cleanTok(tokens[k])) || cleanTok(tokens[k]) === '-i' || cleanTok(tokens[k]) === '--ignore-environment')) k++;
+      continue;
+    }
+    if (PREFIX_WORDS.has(b) || PREFIX_ONE_ARG.has(b)) {
+      k++;
+      while (k < tokens.length && cleanTok(tokens[k]).startsWith('-')) {
+        const f = cleanTok(tokens[k]); k++;
+        if (PREFIX_VALUE_FLAGS.has(f) && k < tokens.length && !cleanTok(tokens[k]).startsWith('-')) k++;
+      }
+      // `timeout 600 npm ci` — consume the duration positional.
+      if (PREFIX_ONE_ARG.has(b) && k < tokens.length && /^[\d.]+[smhd]?$/.test(cleanTok(tokens[k]))) k++;
+      continue;
+    }
+    break;
+  }
+  return tokens.slice(k);
+}
+
+function subcommandOf(rest, mgr) {
+  const vf = valueFlagsFor(mgr);
+  for (let k = 0; k < rest.length; k++) {
+    const t = cleanTok(rest[k]);
+    if (t === '--') return null;
+    if (t.startsWith('-')) { if (vf.has(t)) k++; continue; }
+    return t.toLowerCase();
+  }
+  return null;
+}
+
+function packageArgsAfter(rest, subcmd, mgr) {
+  const vf = valueFlagsFor(mgr);
+  const idx = rest.findIndex((t) => cleanTok(t).toLowerCase() === subcmd && !cleanTok(t).startsWith('-'));
+  const pkgs = [];
+  for (let k = idx + 1; k < rest.length; k++) {
+    const t = cleanTok(rest[k]);
+    if (!t || t === '--') continue;
+    if (t.startsWith('-')) { if (vf.has(t)) k++; continue; }
+    if (t.startsWith('.') || t.startsWith('/')) continue;
+    if (t.includes('://') || t.startsWith('git+') || t.startsWith('file:')) continue;
+    if (t.includes('/') && !t.startsWith('@')) continue;
+    pkgs.push(t);
+  }
+  return pkgs;
+}
+
+// `--help`/`-h` always informational. A bare `<mgr> --version` (no subcommand) too —
+// but NOT `gem install rails --version 7.0.0`, where --version is a value flag, and
+// NOT `pip install -v x`, where -v means verbose.
+function infoOnly(args, sub) {
+  const a = args.map(cleanTok);
+  if (a.some((t) => t === '--help' || t === '-h' || t.startsWith('--help='))) return true;
+  if (sub === null && a.some((t) => t === '--version' || t === '-v' || t === '-V')) return true;
+  return false;
+}
+
+const MSG = {
+  route: 'Package installs must run through Socket Firewall so known-malicious packages are blocked before download. Re-run the SAME command prefixed with `sfw`, e.g. `sfw npm install <pkg>`, `sfw pip install <pkg>`, `sfw uv pip install <pkg>`, `sfw cargo add <pkg>`. A bare install is denied; this is the approved safe path.',
+  bun: 'bun\'s fetch paths (bun install/add/update, bunx, bun x, bun create) are NOT covered by Socket Firewall, so they cannot be malware-screened. bun uses the npm registry: use `sfw npm install <pkg>` for dependencies or `sfw npx -p <pkg> <cmd>` to fetch-and-run a tool. If bun itself must do the fetch, STOP and give the human the exact command to run in their own terminal.',
+  pipx: 'pipx fetches from PyPI outside Socket Firewall coverage. Use `sfw uvx <pkg>` to fetch-and-run a tool, or `sfw pip install <pkg>`. If pipx specifically is required, STOP and hand the human the exact command.',
+  uncovered: (m) => `\`${m}\` fetches code from a registry and is NOT covered by Socket Firewall, so it cannot be malware-screened. There is no safe wrapper for it here: STOP and give the human the exact command to run in their own terminal. Do not substitute a different package or manager to get around this.`,
+  rce: 'This downloads code and executes it in one step, with nothing inspecting what came back. Download it to a file first (`curl -o <file> <url>`), Read the file, then run it — or STOP and give the human the one-liner to run in their own terminal.',
+  pipeExec: 'This pipes one command\'s output straight into a shell or interpreter, which executes it as code without anything inspecting it first. Write the generated script to a file, Read it, then run the file — or STOP and hand the human the command to run in their own terminal.',
+  sfwForged: 'This command defines its own `sfw` (as an alias, a shell function, or a variable) and then uses it, so the `sfw` prefix is a lexical token rather than proof that Socket Firewall ran. Remove the shadowing definition and let the real `sfw` binary execute the install.',
+};
+
+// ===========================================================================
+// 4. STAGE ANALYSIS
+// ===========================================================================
+const npmSpecs = [];
+
+function analyzeStage(stage, ctx) {
+  const { tokens, subshells, redirectSubs, readsStdinRedirect } = stage;
+  const stageHeredocs = stage.heredocs || [];
+  const upstreamFetch = ctx.upstreamFetch;
+
+  // Subshell / brace group as a pipeline stage: `curl … | (cd /tmp && bash)`
+  for (const inner of subshells) analyzeCommand(inner, ctx.depth + 1, { upstreamFetch });
+
+  // Heredoc bodies are data, but an UNQUOTED body's command substitutions execute
+  // regardless of what consumes the body: `cat <<EOF > f` with a `$(npm install x)`
+  // line really installs. A quoted delimiter yields none of these.
+  for (const h of stageHeredocs) for (const s of h.subs) analyzeCommand(s, ctx.depth + 1, { upstreamFetch: false });
+
+  // A substitution in a redirect TARGET runs too, even though the target is dropped
+  // as a non-argument: `cat <<< "$(npm install x)"`, `wc -l < <(npm install x)`.
+  // scanSubs only ever asked whether these were FETCHES (for the RCE check), so the
+  // command inside was never analyzed on its own account.
+  for (const id of redirectSubs) analyzeCommand(subRegistry[id], ctx.depth + 1, { upstreamFetch: false });
+
+  let rest = stripPrefixes(tokens);
+  if (!rest.length) { scanSubs(stage, '', ctx); return; }
+
+  // `sudo -s 'npm install evil'` / `watch -n 1 'npm install evil'`: once the prefix words
+  // are stripped the entire command survives as ONE quoted token, so `head` would be the
+  // whole sentence and match nothing. Re-lex it. Only fires when a single token is ALL
+  // that remains, so `echo "npm install x"` (two tokens) is untouched.
+  if (rest.length === 1 && /\s/.test(cleanTok(rest[0])) && cleanTok(rest[0]).trim()) {
+    analyzeCommand(cleanTok(rest[0]), ctx.depth + 1, { upstreamFetch });
+    scanSubs(stage, '', ctx);
+    return;
+  }
+
+  // A bare `$VAR` in command position expands to whatever it holds — commonly nothing,
+  // which makes the NEXT word the real command: `sfw=; $sfw npm install x` runs a bare
+  // install while looking routed. Drop the reference and judge what follows. (When the
+  // variable actually holds a command, analyzeShellCarriers picks that up separately.)
+  let varHops = 0;
+  while (rest.length > 1 && /^\$\{?\w+\}?$/.test(cleanTok(rest[0])) && varHops++ < 4) {
+    rest = stripPrefixes(rest.slice(1));
+  }
+  if (!rest.length) { scanSubs(stage, '', ctx); return; }
+
+  let routed = false;
+  if (base(rest[0]) === 'sfw') {
+    if (SFW_SHADOWED) block(MSG.sfwForged); else routed = true;
+    rest = stripPrefixes(rest.slice(1));
+  }
+  if (!rest.length) { scanSubs(stage, '', ctx); return; }
+
+  const head = base(rest[0]);
+  const args = rest.slice(1);
+  const argsC = args.map(cleanTok);
+
+  // Non-shell consumers that still execute stdin: the body they receive is a script.
+  if (STDIN_CODE[head] && STDIN_CODE[head](argsC)) {
+    for (const h of stageHeredocs) if (h.body) { h.hardAnalyzed = true; analyzeCommand(h.body, ctx.depth + 1, { upstreamFetch: false }); }
+  }
+
+  // Inline interpreter payloads: `python3 -c "…"`, `node -e "…"`, `osascript -e '…'`.
+  analyzeInlineCode(head, args, ctx);
+
+  // ---- enumerated command-runner binaries -----------------------------------
+  // Programs whose job is to run another command, where that command sits in a KNOWN
+  // position. Enumerating these is safe precisely because the position is fixed — no
+  // guessing about whether an argument is code, which is what made a blanket
+  // "treat every string argument as code" rule unshippable (it blocked PR bodies and
+  // ticket titles). This list buys a round, not closure: any program that execs a
+  // string argument and is not named here is still invisible. See SLOPSQUAT-DEFENSE.md
+  // "Known limits".
+  if (head === 'script') {
+    // macOS: script [-flags] [-t N] [file [command ...]] — skip flags, then the
+    // typescript file, and whatever remains is the command.
+    let k = 0;
+    while (k < argsC.length && argsC[k].startsWith('-')) { const f = argsC[k]; k++; if (f === '-t' && k < argsC.length) k++; }
+    if (k < argsC.length) k++;                                    // the typescript file
+    if (k < argsC.length) analyzeCommand(`${routed ? 'sfw ' : ''}${argsC.slice(k).join(' ')}`, ctx.depth + 1, { upstreamFetch: false });
+    return;
+  }
+  if (head === 'parallel') {
+    // GNU parallel: `parallel <cmd> ::: <items>`. With no command before `:::`, each
+    // item IS the command line.
+    const sep = argsC.indexOf(':::');
+    const before = (sep === -1 ? argsC : argsC.slice(0, sep)).filter((t) => !t.startsWith('-'));
+    if (before.length) analyzeCommand(before.join(' '), ctx.depth + 1, { upstreamFetch: false });
+    else if (sep !== -1) for (const item of argsC.slice(sep + 1)) analyzeCommand(item, ctx.depth + 1, { upstreamFetch: false });
+    return;
+  }
+  if (head === 'expect') {
+    // `expect -c '<expect script>'` — the interesting part is what it spawns.
+    const ci = argsC.indexOf('-c');
+    const body = ci !== -1 ? argsC[ci + 1] || '' : '';
+    for (const m of body.matchAll(/\bspawn\s+([^\n;]+)/g)) analyzeCommand(m[1], ctx.depth + 1, { upstreamFetch: false });
+    return;
+  }
+  if (head === 'systemd-run' || head === 'flock' || head === 'unbuffer' || head === 'chrt' || head === 'taskset') {
+    let k = 0;
+    while (k < argsC.length && argsC[k].startsWith('-')) k++;
+    if (head === 'flock' && k < argsC.length) k++;                // the lock file
+    if (k < argsC.length) analyzeCommand(`${routed ? 'sfw ' : ''}${argsC.slice(k).join(' ')}`, ctx.depth + 1, { upstreamFetch: false });
+    return;
+  }
+  if (head === 'tmux' || head === 'screen') {
+    for (const t of argsC) if (/\s/.test(t) && t.trim()) analyzeCommand(t, ctx.depth + 1, { upstreamFetch: false });
+    return;
+  }
+
+  // `node …/npm-cli.js install x` runs npm with no `npm` token in command position, so
+  // nothing downstream ever sees a manager. Same for the yarn/pnpm entrypoints.
+  if (head === 'node' || head === 'nodejs') {
+    const ent = argsC.find((t) => /(npm-cli\.js|npm[/\\]bin[/\\]npm|yarn\.js|yarn[/\\]bin[/\\]yarn|pnpm\.c?js)$/.test(t));
+    if (ent) {
+      const mgr = /yarn/.test(ent) ? 'yarn' : /pnpm/.test(ent) ? 'pnpm' : 'npm';
+      const tail = argsC.slice(argsC.indexOf(ent) + 1).join(' ');
+      analyzeCommand(`${routed ? 'sfw ' : ''}${mgr} ${tail}`, ctx.depth + 1, { upstreamFetch: false });
+      return;
+    }
+  }
+
+  // `nvm exec <version> npm install x` / `nvm run <version> …` — nvm is the head, so the
+  // manager sits behind a version token that no existing branch steps over.
+  if (head === 'nvm') {
+    const sub = argsC[0];
+    if (sub === 'exec' || sub === 'run') {
+      let k = 1;
+      while (k < argsC.length && argsC[k].startsWith('-')) k++;
+      if (k < argsC.length && /^v?\d/.test(argsC[k])) k++;          // the version token
+      if (k < argsC.length) analyzeCommand(`${routed ? 'sfw ' : ''}${argsC.slice(k).join(' ')}`, ctx.depth + 1, { upstreamFetch: false });
+    }
+    return;
+  }
+
+  // ---- remote code execution: an interpreter fed by an upstream fetch ----
+  // Checked BEFORE the wrapper branch: `curl … | bash` has no `-c`, so the wrapper
+  // branch would return early and miss it.
+  // `echo 'npm install evil' | at now` — at/batch read their command list from stdin, so
+  // they are pipe-executors even though they are not interpreters.
+  if (STDIN_CODE[head] && STDIN_CODE[head](argsC) && (ctx.upstreamHeads || []).length) {
+    if (ctx.upstreamLiteral) analyzeCommand(ctx.upstreamLiteral, ctx.depth + 1, { upstreamFetch: false });
+    else block(MSG.pipeExec);
+    return;
+  }
+
+  if (INTERPRETERS.has(head) || SOURCERS.has(head)) {
+    let readsStdin;
+    if (SOURCERS.has(head)) {
+      readsStdin = argsC.some((t) => t === '-' || /\/dev\/stdin/.test(t)) || !argsC.some((t) => !t.startsWith('-'));
+    } else {
+      // `-s` (sh/bash) and a literal `-` or /dev/stdin mean "code comes from stdin",
+      // and everything after them is script ARGS, not a script file.
+      const stdinIdx = argsC.findIndex((t) => t === '-' || t === '-s' || /\/dev\/stdin/.test(t));
+      const firstPositional = argsC.findIndex((t) => !t.startsWith('-'));
+      readsStdin = stdinIdx !== -1
+        ? (firstPositional === -1 || stdinIdx <= firstPositional)
+        : firstPositional === -1;
+    }
+    // A heredoc or here-string IS this command's stdin. When the command reads stdin
+    // as CODE — `bash <<EOF`, `bash -s <<EOF`, `cat <<EOF | bash`, `bash <<< "…"` —
+    // the body is a script and must be analyzed as one. When it does not — `bash
+    // deploy.sh <<EOF`, `bash -c '…' <<EOF`, `cat`, `tee`, `git commit -F -` — the
+    // body is inert data and analyzing it would block commands that install nothing.
+    if (readsStdin) for (const h of stageHeredocs) if (h.body) { h.hardAnalyzed = true; analyzeCommand(h.body, ctx.depth + 1, { upstreamFetch: false }); }
+
+    if (readsStdin) {
+      // A fetcher upstream means REMOTE code. Any other producer upstream still means
+      // code this interpreter executes without anything inspecting it — the previous
+      // gate only ever fired on FETCHERS, so `echo '…' | bash`, `cat f | bash`,
+      // `base64 -d f | sh`, `jq -r … | bash` and `nc host | sh` all ran unguarded.
+      // (The old second condition compared the boolean `readsStdinRedirect` against the
+      // string 'fetch' and could never be true.)
+      if (upstreamFetch) { block(MSG.rce); return; }
+      if (readsStdinRedirect && redirectSubs.some((id) => subHeadIsFetcher(id))) { block(MSG.rce); return; }
+      if ((ctx.upstreamHeads || []).length) {
+        // When the producer is a literal (`echo 'npm install evil' | bash`) the text is
+        // right there, so analyze it and report the real reason rather than the generic one.
+        if (ctx.upstreamLiteral) analyzeCommand(ctx.upstreamLiteral, ctx.depth + 1, { upstreamFetch: false });
+        block(MSG.pipeExec);
+        return;
+      }
+    }
+  }
+
+  // ---- wrappers: recurse into the code they run ----
+  if (SHELLS.has(head) || head === 'su' || head === 'runuser') {
+    const ci = argsC.findIndex((t) => /^-[a-z]*c[a-z]*$/i.test(t) && t.includes('c'));
+    if (ci !== -1) {
+      const code = args.slice(ci + 1).find((t) => !cleanTok(t).startsWith('-'));
+      // If the code argument is ONLY a substitution (`bash -c "$(curl …)"`), cleanTok
+      // is empty and there is no literal code to analyze — fall through to scanSubs,
+      // which treats a fetch substitution in that position as remote execution.
+      if (code && cleanTok(code)) { analyzeCommand(cleanTok(code), ctx.depth + 1, { upstreamFetch: false }); return; }
+    }
+    if (head === 'runuser') {
+      const dd = argsC.indexOf('--');
+      if (dd !== -1 && args[dd + 1]) { analyzeCommand(args.slice(dd + 1).map(cleanTok).join(' '), ctx.depth + 1, { upstreamFetch: false }); return; }
+    }
+    scanSubs(stage, head, ctx);
+    return;
+  }
+  if (SOURCERS.has(head)) {                       // eval "npm install x"
+    const code = args.map(cleanTok).filter((t) => t && !t.startsWith('-')).join(' ');
+    if (code) analyzeCommand(code, ctx.depth + 1, { upstreamFetch: false });
+    scanSubs(stage, head, ctx);
+    return;
+  }
+  if (head === 'ssh') {
+    const SSH_VALUE = new Set(['-p', '-i', '-o', '-l', '-F', '-L', '-R', '-D', '-b', '-c', '-e', '-m', '-O', '-Q', '-S', '-W', '-w', '-J', '-B', '-E']);
+    let k = 0;
+    while (k < argsC.length && argsC[k].startsWith('-')) { const f = argsC[k]; k++; if (SSH_VALUE.has(f)) k++; }
+    if (k + 1 < argsC.length) analyzeCommand(args.slice(k + 1).map(cleanTok).join(' '), ctx.depth + 1, { upstreamFetch: false });
+    return;
+  }
+  if (head === 'find') {                          // find … -exec npm ci \;
+    for (let k = 0; k < argsC.length; k++) {
+      if (argsC[k] === '-exec' || argsC[k] === '-execdir' || argsC[k] === '-ok') {
+        const cmdToks = [];
+        for (let j = k + 1; j < argsC.length && argsC[j] !== ';' && argsC[j] !== '+'; j++) cmdToks.push(argsC[j]);
+        if (cmdToks.length) analyzeCommand(cmdToks.join(' '), ctx.depth + 1, { upstreamFetch: false });
+      }
+    }
+    return;
+  }
+  // docker/podman/brew deliberately ungated — see SLOPSQUAT-DEFENSE.md "Known limits".
+  if (head === 'docker' || head === 'podman' || head === 'colima' || head === 'brew') return;
+
+  // ---- package managers ----
+  if (NPM_LIKE.has(head)) {
+    const mgr = head;
+    const sub = subcommandOf(args, mgr);
+    if (!sub || infoOnly(argsC, sub)) { scanSubs(stage, head, ctx); return; }
+    if (NPM_INSTALL_SUBS.has(sub)) {
+      if (!routed) { block(MSG.route); return; }
+      npmSpecs.push(...packageArgsAfter(args, sub, mgr)); return;
+    }
+    if (sub === 'dlx') { if (!routed) { block(MSG.route); return; } npmSpecs.push(...packageArgsAfter(args, sub, mgr).slice(0, 1)); return; }
+    if (sub === 'exec' || sub === 'x') {
+      // Like bare `npx <tool>`: usually runs a LOCAL binary. Only explicit fetch
+      // signals are gated (-y/--yes/--package/@version/create-*).
+      const spec = npxFetchSpec(args.slice(args.findIndex((t) => cleanTok(t).toLowerCase() === sub) + 1), mgr);
+      if (!spec) return;
+      if (!routed) { block(MSG.route); return; }
+      if (spec !== '*') npmSpecs.push(spec);
+      return;
+    }
+    if (NPM_CREATE_SUBS.has(sub)) {
+      const pkgs = packageArgsAfter(args, sub, mgr);
+      if (!pkgs.length) return;                    // bare `npm init` only writes package.json
+      if (!routed) { block(MSG.route); return; }
+      npmSpecs.push(pkgs[0]); return;
+    }
+    if (sub === 'audit') {
+      if (packageArgsAfter(args, sub, mgr)[0] === 'fix' && !routed) block(MSG.route);
+      return;
+    }
+    if (sub === 'pack') {
+      const pkgs = packageArgsAfter(args, sub, mgr);
+      if (pkgs.length && !routed) { block(MSG.route); return; }
+      npmSpecs.push(...pkgs); return;
+    }
+    scanSubs(stage, head, ctx); return;
+  }
+
+  if (head === 'yarn') {
+    let a = args;
+    let sub = subcommandOf(a, 'yarn');
+    if (infoOnly(argsC, sub)) return;
+    // `yarn workspace <name> <subcmd> …` / `yarn workspaces foreach -A <subcmd> …`
+    let hops = 0;
+    while ((sub === 'workspace' || sub === 'workspaces') && hops++ < 3) {
+      const i0 = a.findIndex((t) => cleanTok(t).toLowerCase() === sub);
+      let rem = a.slice(i0 + 1);
+      if (sub === 'workspace') rem = rem.slice(rem.findIndex((t) => !cleanTok(t).startsWith('-')) + 1);
+      else { const f = rem.findIndex((t) => cleanTok(t).toLowerCase() === 'foreach'); if (f !== -1) rem = rem.slice(f + 1); }
+      a = rem;
+      sub = subcommandOf(a, 'yarn');
+    }
+    if (sub === null) { if (!routed) block(MSG.route); return; }        // bare `yarn` installs
+    if (sub === 'global') {
+      const i0 = a.findIndex((t) => cleanTok(t).toLowerCase() === 'global');
+      const rem = a.slice(i0 + 1);
+      const s2 = subcommandOf(rem, 'yarn');
+      if (s2 === 'add' || s2 === 'upgrade') {
+        if (!routed) { block(MSG.route); return; }
+        npmSpecs.push(...packageArgsAfter(rem, s2, 'yarn'));
+      }
+      return;
+    }
+    if (sub === 'plugin') {
+      const rem = a.slice(a.findIndex((t) => cleanTok(t).toLowerCase() === 'plugin') + 1);
+      if (subcommandOf(rem, 'yarn') === 'import') { block(MSG.uncovered('yarn plugin import')); }
+      return;
+    }
+    if (sub === 'dlx' || sub === 'create') {
+      if (!routed) { block(MSG.route); return; }
+      npmSpecs.push(...packageArgsAfter(a, sub, 'yarn').slice(0, 1)); return;
+    }
+    if (sub === 'exec') {
+      const spec = npxFetchSpec(a.slice(a.findIndex((t) => cleanTok(t).toLowerCase() === 'exec') + 1), 'yarn');
+      if (!spec) return;
+      if (!routed) { block(MSG.route); return; }
+      if (spec !== '*') npmSpecs.push(spec);
+      return;
+    }
+    if (YARN_INSTALL_SUBS.has(sub)) {
+      if (!routed) { block(MSG.route); return; }
+      npmSpecs.push(...packageArgsAfter(a, sub, 'yarn')); return;
+    }
+    return;
+  }
+
+  if (head === 'npx' || head === 'pnpx') {
+    if (head === 'pnpx') { block(MSG.uncovered('pnpx')); return; }
+    if (infoOnly(argsC, 'npx')) return;
+    const spec = npxFetchSpec(args, 'npm');
+    if (!spec) return;
+    if (!routed) { block(MSG.route); return; }
+    if (spec !== '*') npmSpecs.push(spec);
+    return;
+  }
+
+  if (head === 'bunx') { block(MSG.bun); return; }
+  if (head === 'bun') {
+    const sub = subcommandOf(args, 'default');
+    if (!infoOnly(argsC, sub) && sub && BUN_SUBS.has(sub)) block(MSG.bun);
+    return;
+  }
+  if (head === 'pipx') {
+    const sub = subcommandOf(args, 'default');
+    if (!infoOnly(argsC, sub) && sub && ['install', 'run', 'upgrade', 'upgrade-all', 'inject'].includes(sub)) block(MSG.pipx);
+    return;
+  }
+
+  if (head === 'pip' || head === 'pip3') {
+    const sub = subcommandOf(args, 'default');
+    if (!infoOnly(argsC, sub) && (sub === 'install' || sub === 'download') && !routed) block(MSG.route);
+    return;
+  }
+  if (CODE_INTERPRETERS.has(head)) {
+    const mi = argsC.indexOf('-m');
+    if (mi !== -1 && argsC[mi + 1] === 'pip') {
+      const after = args.slice(mi + 2);
+      const sub = subcommandOf(after, 'default');
+      if (!infoOnly(after.map(cleanTok), sub) && (sub === 'install' || sub === 'download') && !routed) block(MSG.route);
+    }
+    scanSubs(stage, head, ctx);
+    return;
+  }
+
+  if (head === 'uv') {
+    const sub = subcommandOf(args, 'uv');
+    if (infoOnly(argsC, sub)) return;
+    const rem = args.slice(args.findIndex((t) => cleanTok(t).toLowerCase() === sub) + 1);
+    const sub2 = subcommandOf(rem, 'uv');
+    let fetches = false;
+    if (sub === 'add' || sub === 'sync') fetches = true;
+    else if (sub === 'pip' && ['install', 'sync', 'download'].includes(sub2)) fetches = true;
+    else if (sub === 'tool' && ['install', 'run', 'upgrade'].includes(sub2)) fetches = true;
+    // `uv run <script>` fetches nothing, and a URL in its ARGS is just an argument.
+    // Only an exact `--with` / `--with=` pulls a package.
+    else if (sub === 'run' && argsC.some((t) => t === '--with' || t.startsWith('--with='))) fetches = true;
+    if (fetches && !routed) block(MSG.route);
+    return;
+  }
+  if (head === 'uvx') { if (!infoOnly(argsC, 'uvx') && !routed) block(MSG.route); return; }
+
+  if (head === 'cargo') {
+    const sub = subcommandOf(args, 'default');
+    if (infoOnly(argsC, sub)) return;
+    if (sub === 'install' && argsC.includes('--list')) return;
+    if ((sub === 'add' || sub === 'install') && !routed) {
+      if (sub === 'install' && argsC.some((t) => t === '--path')) return;  // local crate
+      block(MSG.route);
+    }
+    return;
+  }
+  if (head === 'poetry') {
+    const sub = subcommandOf(args, 'default');
+    if (!infoOnly(argsC, sub) && ['add', 'install', 'update'].includes(sub) && !routed) block(MSG.route);
+    return;
+  }
+
+  // Managers with no sfw coverage and real slopsquat exposure -> hand to the human.
+  if (head === 'pipenv') {
+    const sub = subcommandOf(args, 'default');
+    if (!infoOnly(argsC, sub) && ['install', 'sync', 'update'].includes(sub)) block(MSG.uncovered('pipenv'));
+    return;
+  }
+  if (head === 'gem') {
+    const sub = subcommandOf(args, 'default');
+    if (!infoOnly(argsC, sub) && (sub === 'install' || sub === 'update')) block(MSG.uncovered('gem'));
+    return;
+  }
+  if (head === 'go') {
+    const sub = subcommandOf(args, 'default');
+    if (infoOnly(argsC, sub)) return;
+    if (sub === 'install' || sub === 'get') {
+      // Go module paths contain slashes, so packageArgsAfter (which drops `a/b`
+      // shorthand) is the wrong filter here. A target is remote unless it is a
+      // local path: `go install ./cmd/server` builds local code and is fine.
+      const i0 = args.findIndex((t) => cleanTok(t).toLowerCase() === sub);
+      const positional = args.slice(i0 + 1).map(cleanTok).filter((t) => t && !t.startsWith('-'));
+      const remote = positional.filter((t) => !t.startsWith('.') && !t.startsWith('/'));
+      if (remote.length) block(MSG.uncovered('go ' + sub));
+    }
+    return;
+  }
+  if (head === 'conda' || head === 'mamba' || head === 'micromamba') {
+    const sub = subcommandOf(args, 'default');
+    if (!infoOnly(argsC, sub) && ['install', 'create', 'update'].includes(sub)) block(MSG.uncovered(head));
+    return;
+  }
+  if (head === 'deno') {
+    const sub = subcommandOf(args, 'default');
+    if (infoOnly(argsC, sub)) return;
+    if (['install', 'add', 'cache'].includes(sub)) { block(MSG.uncovered('deno ' + sub)); return; }
+    if (sub === 'run') {
+      const rem = args.slice(args.findIndex((t) => cleanTok(t).toLowerCase() === 'run') + 1).map(cleanTok);
+      const script = rem.find((t) => !t.startsWith('-'));
+      if (script && (script.includes('://') || script.startsWith('npm:') || script.startsWith('jsr:'))) block(MSG.uncovered('deno run <remote>'));
+    }
+    return;
+  }
+
+  scanSubs(stage, head, ctx);
+}
+
+// `npx`-family fetch detection, shared by npx / npm exec / yarn exec / dlx.
+// Returns null (no fetch), '*' (fetch of an unnamed spec), or the spec string.
+function npxFetchSpec(args, mgr) {
+  const a = args.map(cleanTok);
+  for (let k = 0; k < a.length; k++) {
+    const t = a[k];
+    if (t === '--package' || t === '-p') return a[k + 1] || '*';
+    if (t.startsWith('--package=')) return t.slice(10) || '*';
+    if (t.startsWith('-p=')) return t.slice(3) || '*';
+    if (t === '--yes' || t === '-y' || /^--yes=/.test(t) || /^-y=/.test(t)) {
+      return a.slice(k + 1).find((x) => !x.startsWith('-')) || '*';
+    }
+    if (/^-[a-z]+$/i.test(t) && /[yp]/i.test(t.slice(1))) {
+      return a.slice(k + 1).find((x) => !x.startsWith('-')) || '*';
+    }
+    if (t === '--') continue;
+    if (!t.startsWith('-')) {
+      if (t.lastIndexOf('@') > 0 || /^(@[^/]+\/)?create-/.test(t)) return t;
+      return null;                                  // bare local binary — not gated
+    }
+  }
+  return null;
+}
+
+// Inspect an interpreter's inline program. Two independent signals:
+//   1. a fetch primitive AND an exec primitive in the same payload -> fetch-and-run.
+//   2. string literals inside the program are very often shell commands
+//      (system("npm install x"), execSync('…'), do shell script "…") -> analyze each.
+// Only a literal whose FIRST word is a package manager can block, which is the same
+// command-position rule the rest of the file uses, so prose in a string stays inert.
+function analyzeInlineCode(head, args, ctx) {
+  const flags = INLINE_CODE_FLAGS[head];
+  if (!flags) return;
+  const a = args.map(cleanTok);
+  for (let k = 0; k < a.length; k++) {
+    const t = a[k];
+    let payload = null;
+    if (flags.includes(t)) payload = a[k + 1] || '';
+    else {
+      const long = flags.find((f) => f.startsWith('--') && t.startsWith(`${f}=`));
+      if (long) payload = t.slice(long.length + 1);
+    }
+    if (!payload) continue;
+    if (FETCH_PRIM.test(payload) && EXEC_PRIM.test(payload)) { block(MSG.rce); continue; }
+    const lits = (payload.match(/(['"])(?:\\.|(?!\1)[^\\])*\1/g) || [])
+      .map((l) => l.slice(1, -1).replace(/\\(.)/g, '$1').trim())
+      .filter(Boolean);
+    for (const inner of lits) analyzeCommand(inner, ctx.depth + 1, { upstreamFetch: false });
+    // argv-array form splits the command across separate literals, so no single one
+    // starts with a manager: spawnSync('npm',['install','evil']),
+    // subprocess.run(['npm','install','evil']), new Deno.Command('npm',{args:[…]}).
+    // Only joined when the program actually execs something, which keeps unrelated
+    // literals in a non-exec program from being concatenated into a fake install.
+    // Each SUFFIX, not just the whole run: in
+    // `require('child_process').spawnSync('npm',['install','evil'])` the literals are
+    // ['child_process','npm','install','evil'], so joining from index 0 puts
+    // `child_process` in command position and hides the install. Starting at each
+    // literal recovers `npm install evil`. A suffix only blocks if its first word is a
+    // manager and the rest parses as an install, which is the same command-position
+    // rule used everywhere else.
+    if (lits.length > 1 && EXEC_PRIM.test(payload)) {
+      for (let s = 0; s < lits.length - 1; s++) {
+        analyzeCommand(lits.slice(s).join(' '), ctx.depth + 1, { upstreamFetch: false });
+      }
+    }
+  }
+}
+
+// Shell-native command carriers. A function body, an alias value, a trap handler and a
+// variable holding a command all execute without any recognised wrapper BINARY, which
+// makes them the highest-reachability entries in the whole bypass class — they need
+// nothing installed and no obfuscation. Patterns are deliberately anchored to statement
+// boundaries and, for functions, require the literal `()`, so the same words appearing
+// inside quoted prose (`echo "text { npm install }"`) never match.
+// A definition that is never invoked runs nothing, so those are analyzed in soft
+// (note-only) mode rather than blocked.
+function analyzeShellCarriers(cmd, depth) {
+  const isInvoked = (name) => {
+    const stripped = cmd.replace(new RegExp(`(alias\\s+)?\\b${name}\\s*(\\(\\s*\\)|=)`, 'g'), ' ');
+    return new RegExp(`(^|[;&|(]|\\s)${name}(\\s|;|&|\\||$)`).test(stripped);
+  };
+  const run = (body, name) => {
+    if (!body || !body.trim()) return;
+    if (!name || isInvoked(name)) analyzeCommand(body, depth + 1, { upstreamFetch: false });
+    else analyzeSoft(body, depth + 1);
+  };
+  let m;
+
+  const fnParen = /(?:^|[;&|]\s*)(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*\{([\s\S]*?)\}/g;
+  while ((m = fnParen.exec(cmd))) run(m[2], m[1]);
+
+  const fnWord = /(?:^|[;&|]\s*)function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([\s\S]*?)\}/g;
+  while ((m = fnWord.exec(cmd))) run(m[2], m[1]);
+
+  const alias = /(?:^|[;&|]\s*)alias\s+([A-Za-z_][A-Za-z0-9_-]*)=(['"])([\s\S]*?)\2/g;
+  while ((m = alias.exec(cmd))) run(m[3], m[1]);
+
+  // A trap handler fires on its signal (EXIT and DEBUG fire unconditionally), so it is
+  // live code, not a definition awaiting invocation.
+  const trap = /(?:^|[;&|]\s*)trap\s+(['"])([\s\S]*?)\1/g;
+  while ((m = trap.exec(cmd))) run(m[2], null);
+
+  // `c='npm install x'; $c` — only when the variable is dereferenced in COMMAND
+  // position. `MSG="npm install docs"; echo $MSG` must stay allowed, so a mere mention
+  // is not enough.
+  const assign = /(?:^|[;&|]\s*)([A-Za-z_][A-Za-z0-9_]*)=(['"])([\s\S]*?)\2/g;
+  while ((m = assign.exec(cmd))) {
+    const [, name, , val] = m;
+    if (val && val.trim() && new RegExp(`(^|[;&|]\\s*)\\$\\{?${name}\\b`).test(cmd)) {
+      analyzeCommand(val, depth + 1, { upstreamFetch: false });
+    }
+  }
+}
+
+function subHeadIsFetcher(subId) {
+  const inner = subRegistry[subId];
+  if (!inner) return false;
+  const st = splitStatements(inner)[0];
+  if (!st || !st.length) return false;
+  const r = stripPrefixes(st[0].tokens);
+  return r.length ? FETCHERS.has(base(r[0])) : false;
+}
+
+// A fetch substitution that the enclosing word EXECUTES: `python3 <(curl …)`,
+// `bash -c "$(curl …)"`, `eval "$(curl …)"`. NOT `node app.js "$(curl …)"`, where the
+// substitution is data passed to a script.
+function scanSubs(stage, head, ctx) {
+  const { tokens, redirectSubs } = stage;
+  const rest = stripPrefixes(tokens);
+  const args = rest.slice(1);
+  const executes = SOURCERS.has(head) || INTERPRETERS.has(head);
+  const positional = args.filter((t) => !cleanTok(t).startsWith('-'));
+  const firstPositional = positional[0];
+
+  for (let idx = 0; idx < tokens.length; idx++) {
+    for (const id of subsIn(tokens[idx])) {
+      analyzeCommand(subRegistry[id], ctx.depth + 1, { upstreamFetch: false });
+      if (!executes || !subHeadIsFetcher(id)) continue;
+      const inFirstPositional = firstPositional !== undefined && subsIn(firstPositional).includes(id);
+      const isRedirectSource = redirectSubs.includes(id);
+      if (inFirstPositional || isRedirectSource) block(MSG.rce);
+    }
+  }
+  for (const id of redirectSubs) {
+    if (executes && subHeadIsFetcher(id) && positional.length === 0) block(MSG.rce);
+  }
+}
+
+// ===========================================================================
+// 5. COMMAND ANALYSIS (recursive)
+// ===========================================================================
+const seenCommands = new Set();
+
+// Analyze a heredoc body whose consumer is NOT known to execute stdin: any finding is
+// downgraded to a NOTE and any package specs it turned up are discarded.
+function analyzeSoft(cmd, depth) {
+  const mark = npmSpecs.length;
+  softDepth++;
+  try { analyzeCommand(cmd, depth, { upstreamFetch: false }); }
+  finally { softDepth--; npmSpecs.length = mark; }
+}
+
+function analyzeCommand(cmd, depth = 0, opts = {}) {
+  if (!cmd || depth > 8) return;
+  // NOTE: `key` below folds in softDepth so a soft pass never suppresses the real
+  // block that a later hard pass over the same text would produce.
+  const key = depth + '' + cmd + '' + (opts.upstreamFetch ? 1 : 0) + (softDepth > 0 ? 'S' : 'H');
+  if (seenCommands.has(key)) return;
+  seenCommands.add(key);
+
+  for (const stages of splitStatements(cmd)) {
+    const heads = stages.map((s) => {
+      const r = stripPrefixes(s.tokens);
+      const r2 = r.length && base(r[0]) === 'sfw' ? stripPrefixes(r.slice(1)) : r;
+      return r2.length ? base(r2[0]) : '';
+    });
+    stages.forEach((s, idx) => {
+      const upstreamFetch = (idx > 0 && heads.slice(0, idx).some((h) => FETCHERS.has(h)))
+        || (idx === 0 && !!opts.upstreamFetch)
+        || (stages.length === 1 && !!opts.upstreamFetch);
+      // Upstream context for the pipe-into-interpreter check. `upstreamLiteral` is the
+      // text of an echo/printf producer, which lets `echo 'npm install evil' | bash`
+      // report the actual install rather than only the generic pipe warning.
+      const upstreamHeads = heads.slice(0, idx).filter(Boolean);
+      let upstreamLiteral = '';
+      for (let u = 0; u < idx; u++) {
+        if (heads[u] !== 'echo' && heads[u] !== 'printf') continue;
+        const ur = stripPrefixes(stages[u].tokens).slice(1)
+          .map(cleanTok).filter((t) => t && !t.startsWith('-'));
+        if (ur.length) upstreamLiteral += `${ur.join(' ')}\n`;
+      }
+      analyzeStage(s, { depth, upstreamFetch, upstreamHeads, upstreamLiteral });
+    });
+    // Any heredoc body no stage claimed as code goes through the note-only pass, so
+    // an install hidden in a body bound for an unrecognised consumer still lands in
+    // the guard log even though it no longer blocks.
+    const inertOnly = heads.length > 0 && heads.every((h) => DATA_SINKS.has(h));
+    const claimed = new Set();
+    for (const s of stages) {
+      for (const h of (s.heredocs || [])) {
+        if (!h.body || h.hardAnalyzed || claimed.has(h) || inertOnly) continue;
+        claimed.add(h);
+        analyzeSoft(h.body, depth + 1);
+      }
+    }
+  }
+}
+
+// ===========================================================================
+// 6. PACKAGE CHECKS (npm ecosystem): typosquat -> age -> OSV malware
+// ===========================================================================
+function loadJsonList(file) {
+  try {
+    const v = JSON.parse(fs.readFileSync(path.join(__dirname, file), 'utf8'));
+    return Array.isArray(v) ? v.map((s) => String(s).toLowerCase()) : [];
+  } catch { return []; }
+}
+const POPULAR = loadJsonList('safe-install-popular-packages.json');
+const ALLOW_TYPO = loadJsonList('safe-install-typosquat-allow.json');
+const popularSet = new Set(POPULAR);
+const allowTypoSet = new Set(ALLOW_TYPO);
+
+function editDistance(a, b) {                   // optimal string alignment
+  const m = a.length, n = b.length;
+  if (Math.abs(m - n) > 2) return 99;
+  const d = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) d[i][0] = i;
+  for (let j = 0; j <= n; j++) d[0][j] = j;
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+    }
+  }
+  return d[m][n];
+}
+
+function typosquatMatch(name) {
+  const n = name.toLowerCase();
+  if (popularSet.has(n) || allowTypoSet.has(n)) return null;
+  const scoped = n.startsWith('@');
+  let best = null;
+  for (const p of POPULAR) {
+    if (p.startsWith('@') !== scoped) continue;
+    if (p.length < 4) continue;
+    const dist = editDistance(n, p);
+    const limit = Math.max(p.length, n.length) > 7 ? 2 : 1;
+    if (dist >= 1 && dist <= limit && (!best || dist < best.dist)) best = { pkg: p, dist };
+  }
+  return best;
+}
+
+function splitSpec(spec) {
+  let s = spec;
+  const alias = s.match(/^[^@][^@]*@npm:(.+)$/) || s.match(/^@[^/]+\/[^@]+@npm:(.+)$/);
+  if (alias) s = alias[1];
+  let name = s, version = '';
+  const at = s.lastIndexOf('@');
+  if (at > 0) { name = s.slice(0, at); version = s.slice(at + 1); }
+  return { name, version };
+}
+
+function fetchTimes(name) {
+  try {
+    const o = execFileSync('npm', ['view', name, 'time', '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15000 });
+    const times = JSON.parse(o);
+    return times && typeof times === 'object' ? times : null;
+  } catch { return null; }
+}
+const isStable = (v) => /^\d+\.\d+\.\d+$/.test(v);
+function newestAged(times) {
+  const now = Date.now(); const aged = [];
+  for (const [v, iso] of Object.entries(times)) {
+    if (v === 'modified' || v === 'created' || !isStable(v)) continue;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms) && now - ms >= MIN_AGE_MS) aged.push([v, ms]);
+  }
+  if (!aged.length) return null;
+  aged.sort((a, b) => a[1] - b[1]);
+  return aged[aged.length - 1][0];
+}
+function osvAdvisories(name, version) {
+  try {
+    const body = JSON.stringify({ version, package: { name, ecosystem: 'npm' } });
+    const o = execFileSync('curl', ['-s', '-m', '8', '-X', 'POST', 'https://api.osv.dev/v1/query', '-H', 'Content-Type: application/json', '-d', body], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000 });
+    const ids = (JSON.parse(o || '{}').vulns || []).map((v) => (v && v.id) || '').filter(Boolean);
+    return { mal: ids.filter((i) => i.startsWith('MAL-')), other: ids.filter((i) => !i.startsWith('MAL-')) };
+  } catch { return null; }
+}
+
+function checkPackages(specs) {
+  const seen = new Set();
+  for (const raw of specs) {
+    const spec = cleanTok(raw);
+    if (!spec || seen.has(spec)) continue;
+    seen.add(spec);
+    const { name, version } = splitSpec(spec);
+    if (!name || name.startsWith('-')) continue;
+
+    if (!TYPO_BYPASS) {
+      const squat = typosquatMatch(name);
+      if (squat) {
+        block(`"${name}" looks like a typosquat of "${squat.pkg}" (edit distance ${squat.dist}) and is not itself a known-popular package. If you meant "${squat.pkg}", install that. If this package is genuinely intended, break-glass is human-only: a human relaunches Claude Code with SAFE_INSTALL_ALLOW_TYPOSQUAT=1, adds the name to safe-install-typosquat-allow.json, or installs it manually in their own terminal.`);
+        continue;
+      }
+    }
+
+    const times = fetchTimes(name);
+    if (!times) continue;                          // lookup failed -> fail-open
+
+    let judge = null;
+    if (version && /^\d/.test(version) && times[version]) judge = version;
+    else {
+      let newest = null, newestMs = -1;
+      for (const [v, iso] of Object.entries(times)) {
+        if (v === 'modified' || v === 'created' || !isStable(v)) continue;
+        const ms = Date.parse(iso);
+        if (Number.isFinite(ms) && ms > newestMs) { newestMs = ms; newest = v; }
+      }
+      judge = newest;
+    }
+    if (!judge || !times[judge]) continue;
+
+    let target = judge, rewrite = null;
+    const ageMs = Date.now() - Date.parse(times[judge]);
+    if (Number.isFinite(ageMs) && ageMs < MIN_AGE_MS) {
+      const aged = newestAged(times);
+      if (aged) { target = aged; rewrite = `${name}@${aged}`; }
+      else {
+        block(`no version of "${name}" is older than the ${minAgeDays}-day release-age floor — the package itself is brand new, which is the strongest typosquat/slopsquat signal. If it is genuinely trusted, break-glass is human-only: a human relaunches with SAFE_INSTALL_MIN_AGE_DAYS=0 or installs manually in their own terminal.`);
+        continue;
+      }
+    }
+
+    const osv = osvAdvisories(name, target);
+    if (osv && osv.mal.length) {
+      block(`"${name}" version ${target} carries known-MALWARE advisories per OSV.dev (${osv.mal.slice(0, 3).join(', ')}). Do NOT install any version, and do NOT try another registry or a similar name. There is no agent-side override: only a human, installing manually in their own terminal, can accept this risk.`);
+      continue;
+    }
+    if (rewrite) {
+      block(`release-age floor (${minAgeDays}d): the version of "${name}" that would install is too fresh to trust yet. A compromised release is usually caught during this soak window, so install the newest sufficiently-aged version instead — re-run pinned as \`${rewrite}\`. (Break-glass is human-only: a human relaunches with SAFE_INSTALL_MIN_AGE_DAYS=0, or installs manually in their own terminal.)`);
+      continue;
+    }
+    if (osv && osv.other.length) {
+      note(`${name}@${target} has ${osv.other.length} known non-malware advisories (${osv.other.slice(0, 3).join(', ')}) — informational only.`);
+    }
+  }
+}
+
+// ===========================================================================
+// 7. RUN
+// ===========================================================================
+try {
+  analyzeCommand(rawCmd, 0, {});
+  // Shell-native carriers are scanned over the WHOLE command rather than per stage: a
+  // function body and its invocation, or an assignment and its dereference, are
+  // different statements, so no single stage ever sees both halves.
+  analyzeShellCarriers(rawCmd, 0);
+  if (!out.some((l) => l.startsWith('BLOCK'))) checkPackages(npmSpecs);
+} catch {
+  process.exit(1);                                 // fail-open on internal error
+}
+if (out.length) process.stdout.write(out.join('\n') + '\n');
+process.exit(0);

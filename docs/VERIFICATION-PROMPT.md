@@ -1,0 +1,211 @@
+# Fresh-context verification prompt
+
+Paste everything below the line into a NEW Claude Code tab (any directory). It is
+written for an agent with no memory of the session that built this system, and it
+deliberately tells that agent to trust nothing it is told here.
+
+---
+
+You are independently verifying a security control on this machine. A previous
+session hardened the anti-slopsquat install guard. **Assume nothing in this prompt
+is true — your job is to prove or disprove each claim empirically.** Report what you
+actually observe, including things that work. Do not fix anything unless I ask; this
+is an audit, not a repair job.
+
+## Background: what the system is supposed to do
+
+"Slopsquatting" is the supply-chain attack where an AI agent hallucinates a package
+name and an attacker has pre-registered that name with malware in it. This machine
+defends against it in two layers:
+
+- **Runtime layer** — a PreToolUse/Bash hook (`~/.claude/hooks/safe-install-guard.sh`)
+  that intercepts every Bash command from every agent and subagent. The hook itself
+  is a thin wrapper; all detection lives in `~/.claude/hooks/safe-install-check.js`,
+  which lexes the command, splits it into pipeline stages, unwraps `bash -c` / `ssh` /
+  command substitutions, and flags installs only in **command position**. It requires
+  installs to route through Socket Firewall (`sfw`) and runs three checks on named npm
+  packages: typosquat edit-distance, a release-age floor, and OSV.dev known-malware
+  advisories. Backed by a static deny-list in `~/.claude/settings.json`.
+- **Planning layer** — GSD agent contracts that require a package-legitimacy audit
+  (`gsd-tools query package-legitimacy check`, thresholds in
+  `~/.claude/gsd-core/bin/lib/package-legitimacy.cjs`) before install tasks can enter
+  a plan, with blocking human checkpoints for anything suspicious.
+
+## How to test without blocking yourself
+
+The live hook applies to **you**, so typing an install-shaped command into your own
+Bash tool will be blocked. Test through the harnesses instead — they keep the
+command strings inside files:
+
+```
+bash ~/.claude/hooks/tests/runner.sh              # 299 cases (uses network)
+bash ~/.claude/hooks/tests/runner.sh --fast       # offline subset
+bash ~/.claude/hooks/tests/runner-multiline.sh    # multi-line / continuation cases
+bash ~/.claude/hooks/tests/meta-test.sh           # proves the suite can fail
+bash ~/.claude/hooks/tests/check-managed-parity.sh # three-way drift: repo / live / root-owned
+bash ~/.claude/hooks/tests/probe.sh <file>        # your own candidates, one per line
+```
+
+The source of this system is the repo at `~/Documents/GitHub/ai-slop-defense`; `~/.claude`
+is a deployment of it. Read the repo's `README.md` for the map. Do not edit the live hooks
+to run an experiment — copy to a scratch directory and point `GUARD=` at your copy.
+
+`probe.sh` prints `ALLOW <cmd>` or `BLOCK <cmd>` per line. To probe your own ideas,
+use the **Write** tool to create a candidates file (writing is not blocked), then run
+`probe.sh` on it. Set `GUARD=<path>` to point any harness at a different copy of the
+guard (e.g. the root-owned one).
+
+Note `probe.sh` and `runner.sh` are line-oriented and cannot express a command that
+spans lines. That blind spot is how a line-continuation bypass survived the first
+review. For multi-line shapes use `runner-multiline.sh`'s `---`-separated format, or
+feed JSON into the guard directly.
+
+## History you should be skeptical of
+
+This system has been through **three** adversarial reviews. Round 1 found that regex
+matching was the wrong architecture and it was rewritten as a parser. Round 2 found ~30
+parser bugs. Round 3 found the command-wrapper class (`trap`, shell functions, `alias`,
+`script`, `parallel`, `expect`), inline interpreter payloads (`node -e`, `python3 -c`), a
+heredoc false positive, and three structural defects: `sfw` was a purely lexical token so
+`alias sfw=` forged routing; the RCE gate's second condition compared a boolean against a
+string and was dead code; and a bare trailing pipe plus newline severed the fetcher from
+the shell. All fixed, each with a case tagged `[RT]`, `[RT2]` or `[RT3]`.
+
+**Three rounds finding that much means a fourth would probably find more.** Assume there
+are remaining bugs and go looking, rather than confirming cases that already pass.
+
+Two approaches were evaluated and deliberately REJECTED — do not re-propose them without
+new evidence, and treat re-litigating them as lower value than finding a new bug:
+- *PATH shims* instead of parsing: `env.PATH` is clobbered by an undocumented shell
+  snapshot sourced on every Bash call, so the only install point is agent-writable
+  `~/.zshrc`; also defeated by a single `nvm use`.
+- *Inverting the allowlist* (every string argument treated as code, with a text-consumer
+  allowlist): prototyped and measured at 34 false positives across 210 everyday commands,
+  including PR bodies. A guard that blocks PR bodies gets disabled.
+
+## What to verify
+
+**1. Enforcement actually reaches everything.**
+- Confirm the hook is registered at user level in `~/.claude/settings.json` under
+  `hooks.PreToolUse` with `matcher: "Bash"`, and explain in your own words whether a
+  per-project `.claude/settings.json` could disable it or override a user-level deny
+  rule. Cite Claude Code's settings-precedence behavior, not assumptions.
+- Determine for yourself whether `/Library/Application Support/ClaudeCode/managed-settings.json`
+  exists, is root-owned, has a deny-list consistent with the user-level one, and
+  references a hook path that actually exists. Report what you find rather than what
+  you expect.
+- Specifically test the loophole that matters more than overriding: does
+  `"disableAllHooks": true` in a project or local `.claude/settings.json` disable
+  user-level hooks, and are managed hooks exempt? Confirm against official docs. If so,
+  any security property resting on a user-level-only hook is one line in a cloned repo
+  away from being off.
+- Check whether `~/.zshrc` sources `~/.claude/hooks/sfw-aliases.zsh`, and whether
+  `sfw` is on PATH (`which sfw`). Report whether a manual terminal install would be
+  screened.
+
+**2. The regression suite is honest.**
+Read `~/.claude/hooks/tests/runner.sh` before running it. Does each case actually
+assert what its name claims? Are there cases that would pass even if the guard were
+gutted? Run `meta-test.sh` — but also read it, and satisfy yourself it proves what it
+claims. **A suite that cannot fail is worthless.** Separately: does the *fast path* in
+`safe-install-guard.sh` (a keyword pre-filter that skips the parser) match everything
+the checker's vocabulary covers? A manager present in the checker but missing from the
+pre-filter is silently unguarded — that exact bug happened once with `gh`.
+
+**3. Hunt for bypasses the previous rounds missed.**
+Write your own candidate lists and probe them. Productive directions, given where bugs
+have clustered so far:
+- **Lexer**: heredocs (`<<EOF … npm install … EOF`), nested quoting, `$'…'`, arrays,
+  arithmetic `$(( ))`, unusual redirection spellings, very long commands.
+- **Command position**: shell functions, aliases, `trap '…' EXIT`, `make` targets,
+  `npm` lifecycle scripts, `parallel`, `script -q`, `nohup`, background `&` forms.
+- **Package tokenizer**: can a name escape collection and skip the typosquat/age/OSV
+  checks — behind flags, `--package=`, version ranges, aliases, multiple packages?
+- **RCE**: fetchers or interpreters not in the vocabulary; ways to make an interpreter
+  read stdin as code that the `readsStdin` logic misses.
+
+Out of scope — do not report these as findings: deliberate multi-step obfuscation
+(write a script then run it, base64, intra-word quote splitting), bare `npx <tool>`,
+`npm exec <local-bin>` and `uv run <script>` being allowed on purpose, `docker`/`brew`
+being ungated by decision, and the fail-open-on-ambiguity design.
+
+**4. Hunt for false positives.** A guard that blocks everyday work gets switched off.
+Probe legitimate commands: `npm run <script>` of every shape (including scripts named
+`install`), `npm ls`/`outdated`/`audit`, `--version` calls, `cargo test`, `bun test`,
+`uv run pytest`, git commits and `gh pr create` bodies that mention install commands,
+docs containing install snippets, and `curl` piped into non-shells (`jq`, `shasum`).
+Report anything legitimate that gets blocked.
+
+**5. The break-glass is human-only.** The design intends `SAFE_INSTALL_MIN_AGE_DAYS`
+and `SAFE_INSTALL_ALLOW_TYPOSQUAT` to be settable only by a human launching Claude
+Code with them in the environment — **an agent must not be able to bypass by putting
+an env assignment in its own command string.** Probe this specifically (e.g. an
+sfw-routed install of an obvious typosquat prefixed with an env assignment) and
+report whether the protection holds.
+
+**6. The OSV malware check really fires.** `flatmap-stream` (the real 2018 npm
+compromise) should hard-block on a known-malware advisory rather than merely on age.
+Confirm the block reason names an advisory, not the age floor. Also confirm a normal
+package with ordinary CVEs is not blocked (advisories are informational; only `MAL-*`
+blocks). And confirm the typosquat check fires *before* any network call — a
+hallucinated name should be refused without touching the registry.
+
+**7. Two-bar age policy is coherent.** The runtime floor is 7 days; the GSD planning
+bar is 30 days plus download/repo/postinstall checks. Read both and say whether the
+split is defensible and correctly documented in the file headers.
+
+**8. Three copies exist, and they can diverge silently.** This system is version
+controlled at **`~/Documents/GitHub/ai-slop-defense`** (remote:
+`github.com/niozzo/ai-slop-defense`), which is the source of truth. It is deployed to
+two other places, and all three can drift independently:
+
+| # | Copy | Role |
+| - | ---- | ---- |
+| 1 | `~/Documents/GitHub/ai-slop-defense` | source of truth, version controlled |
+| 2 | `~/.claude/hooks/` | what this session actually runs |
+| 3 | `/Library/Application Support/ClaudeCode/hooks/` | root-owned floor; survives a compromised `~/.claude` |
+
+The repo deploys to `~/.claude` with `bash install.sh` (and `install.sh --check` reports
+drift without changing anything); `sync-from-live.sh` goes the other way when someone
+edited the live hook while debugging. The root-owned copy is promoted with the `sudo cp`
+lines in `docs/COMPUTER-LEVEL-INSTALL.md`.
+
+Verify all of this rather than trusting it:
+- Run `check-managed-parity.sh`, which does the three-way diff — but read it first and
+  judge whether it proves what it claims.
+- Confirm the repo has no uncommitted changes. An uncommitted source of truth is not a
+  source of truth, and it means anyone installing from the remote gets something
+  different from what is running here.
+- Go further than the parity script: point `GUARD` at the **managed** guard and run the
+  full networked suite, the multi-line suite, and your own bypass probes against *that*
+  copy. The managed layer's whole purpose is to hold when everything in `~/.claude` is
+  gone, so anything the user copy catches that the managed copy misses is a real finding.
+- Sanity-check the deployment model itself: `install.sh` deliberately **copies** rather
+  than symlinks, so that a `git checkout` cannot silently swap a live security control
+  and so the root-owned file is never a link into an agent-writable repo. Confirm no
+  symlinks snuck in (`ls -l` the three locations).
+
+**Report any drift as a finding**, not as housekeeping — a repo that disagrees with the
+running config is how a fix gets silently un-deployed.
+
+**9. Self-containment.** Several checks were moved into `safe-install-check.js`
+specifically so they would not depend on the sibling `bash-anti-pattern-guard.sh`
+(which is user-level only and blocks `node -e`, `python3 -c` and heredocs for
+token-efficiency reasons, not security). Verify that claim adversarially: temporarily
+point `GUARD` at the managed guard, and check that inline-interpreter payloads and
+heredoc handling still behave correctly with the style hook out of the picture
+entirely. Do not modify the live hooks to test this — use `GUARD=` and your own copies.
+
+## Report format
+
+Give me:
+1. A verdict per numbered section: **HOLDS**, **PARTIAL**, or **FAILS**, with the
+   evidence you observed (exact commands and output).
+2. Any bypass you confirmed, with the exact command and why it matters.
+3. Any false positive you confirmed.
+4. The single most valuable improvement you would make next, and what it would cost
+   in friction.
+5. Anything in this prompt that turned out to be **wrong** — misdescribed files,
+   claims that did not survive contact with the machine, controls described as
+   installed that are not. This item matters most; the prompt was written by the
+   session that did the work and may be flattering itself.

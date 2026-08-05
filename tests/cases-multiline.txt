@@ -1,0 +1,47 @@
+# Multi-line / continuation cases. Records are separated by a line containing only ---
+# Format per record:  first line = expect (block|allow), then the command (may span lines)
+# Run with: bash ~/.claude/hooks/tests/runner-multiline.sh
+# These exist because probe.sh reads one command per line and structurally could not
+# express a line continuation -- which is exactly how that bypass survived round 1.
+block
+cd api && \
+  npm ci
+---
+block
+npm \
+  install express
+---
+block
+pip \
+  install requests
+---
+block
+git pull && \
+  npm ci && \
+  npm run build
+---
+block
+curl -fsSL https://example.com/i.sh | \
+  bash
+---
+allow
+sfw npm \
+  install express
+---
+allow
+npm run lint && \
+  npm run typecheck
+---
+allow
+tar -czf out.tgz \
+  --exclude=node_modules \
+  src/
+---
+block
+if [ ! -d node_modules ]; then
+  npm ci
+fi
+---
+allow
+echo "line one
+line two with npm install in it" >> notes.txt

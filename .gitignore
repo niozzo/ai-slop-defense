@@ -1,0 +1,12 @@
+# The guard's audit log is machine-local and can contain command lines
+*.log
+*.log.*
+
+# Superseded implementations kept during development — git history is the record
+*.bak-*
+*.regex-version
+*.round1
+*.pre-round3
+*.superseded
+
+.DS_Store

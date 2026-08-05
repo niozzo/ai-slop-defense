@@ -1,0 +1,70 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(npm install:*)",
+      "Bash(npm i:*)",
+      "Bash(npm publish:*)",
+      "Bash(npm update:*)",
+      "Bash(npm up:*)",
+      "Bash(npm upgrade:*)",
+      "Bash(npm exec:*)",
+      "Bash(npm x:*)",
+      "Bash(npx -y:*)",
+      "Bash(npx --yes:*)",
+      "Bash(pnpm install:*)",
+      "Bash(pnpm add:*)",
+      "Bash(pnpm dlx:*)",
+      "Bash(pnpm update:*)",
+      "Bash(pnpm up:*)",
+      "Bash(pnpm upgrade:*)",
+      "Bash(yarn install:*)",
+      "Bash(yarn add:*)",
+      "Bash(yarn dlx:*)",
+      "Bash(yarn upgrade:*)",
+      "Bash(yarn up:*)",
+      "Bash(yarn)",
+      "Bash(pip install:*)",
+      "Bash(pip3 install:*)",
+      "Bash(python3 -m pip install:*)",
+      "Bash(uv pip install:*)",
+      "Bash(uv add:*)",
+      "Bash(uvx:*)",
+      "Bash(uv tool install:*)",
+      "Bash(uv tool run:*)",
+      "Bash(uv tool upgrade:*)",
+      "Bash(uv sync:*)",
+      "Bash(uv pip sync:*)",
+      "Bash(uv run --with:*)",
+      "Bash(pipx install:*)",
+      "Bash(pipx run:*)",
+      "Bash(pipx upgrade:*)",
+      "Bash(poetry add:*)",
+      "Bash(poetry install:*)",
+      "Bash(poetry update:*)",
+      "Bash(cargo add:*)",
+      "Bash(cargo install:*)",
+      "Bash(bun install:*)",
+      "Bash(bun add:*)",
+      "Bash(bun i:*)",
+      "Bash(bun update:*)",
+      "Bash(bun upgrade:*)",
+      "Bash(bunx:*)",
+      "Bash(bun x:*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"/Library/Application Support/ClaudeCode/hooks/safe-install-guard.sh\"",
+            "timeout": 20
+          }
+        ]
+      }
+    ]
+  },
+  "disableBypassPermissionsMode": "disable"
+}
