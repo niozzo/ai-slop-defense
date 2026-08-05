@@ -30,6 +30,7 @@ different name after being told no.
 | `docs/SLOPSQUAT-DEFENSE.md` | The guide. Written for a human to read start to finish, with an agent quick-reference. |
 | `docs/COMPUTER-LEVEL-INSTALL.md` | Promoting the guard to root-owned, un-overridable policy. |
 | `docs/VERIFICATION-PROMPT.md` | A prompt for a fresh agent session to audit the whole thing adversarially. |
+| `.planning/TRIAGE.md` | The backlog. Every deferred item with the trigger that makes it worth doing, including the dispositions of the honest limits below. |
 | `install.sh` / `sync-from-live.sh` | Deploy repo → machine, and pull machine → repo. |
 
 ## Requirements
@@ -115,31 +116,60 @@ understanding what it was protecting.
 
 ## Honest limits
 
+Every limit carries its disposition. **Backlog** means a concrete work item exists in
+[`.planning/TRIAGE.md`](.planning/TRIAGE.md) with an explicit trigger — it gets done when
+the trigger fires, not before. **Accepted** means it will not be addressed: the trade-off
+was examined and stands, and re-opening it needs a new threat, not another review round.
+
 - **An install with no manager name in it is invisible.** `make install`,
   `npm run setup`, `./scripts/bootstrap.sh` — the install lives in a Makefile recipe or a
-  package.json script, so no parser rule reaches it. This is the real weak point, and it
-  belongs to Socket Firewall and the planning gate rather than the parser.
+  package.json script, so the parser sees the outer command but has nothing checkable in
+  it. This is the real weak point. **Backlog: SD-06** — ambient `sfw`, empirically scoped:
+  `sfw make install` is valid today, and the proxy env it injects inherits into every
+  child process a recipe spawns — plus **SD-13**, NOTE-only telemetry to measure how often
+  the path is actually exercised before deciding on enforcement.
 - **The command-runner list buys a round, not closure.** There is always another program
   that executes a string argument. The alternative — treating every string argument as
   code — was prototyped and measured at 34 false positives across 210 everyday commands,
   including PR bodies. A guard that blocks PR bodies gets switched off, which is worse.
-- **Deliberate obfuscation wins.** Write a script to disk and run it, base64-decode a
-  command, split a word across quotes. Out of scope by design.
+  **Accepted** — every common macOS argv-executor is verified handled and pinned by
+  regression cases. **Backlog: SD-14** adds only an instrument (an offline transcript
+  audit that catches the next runner on evidence rather than luck), never enforcement.
+- **Deliberate obfuscation wins.** Base64-decode a command, split a word across quotes,
+  stage the payload behind an alias chain. Out of scope by design. **Accepted** — with one
+  carve-out that turned out not to be obfuscation at all: an agent writing an ordinary
+  setup script and then running it is careless workflow (agent rules on this machine
+  encourage the write-a-file pattern), and that shape currently clears every layer.
+  **Backlog: SD-11** — read agent-executed scripts through the existing parser at hook
+  time, inheriting its measured false-positive profile.
 - **Typosquat distance is npm-only.** PyPI and crates.io get Socket Firewall screening and
   the routing requirement, but no edit-distance check. This is the largest remaining gap,
-  since slopsquatting concentrates on PyPI — closing it needs a second curated name list,
-  which is a feature rather than a fix.
-- **Transitive dependencies are never screened.** Only the names you type are checked.
-  `event-stream@3.3.6` — the actual 2018 attack — is allowed, because the malware lived in
-  a dependency rather than in the package named on the command line. Socket Firewall is
-  the layer that covers this.
+  since slopsquatting concentrates on PyPI. **Backlog: SD-02** — the PyPI port, scoped to
+  a bounded four-point delta with the PEP 503 normalization trap named — and **SD-03**
+  (Go/Cargo, gated on SD-02's plumbing).
+- **Transitive dependencies are never screened here.** Only the names you type are
+  checked. `event-stream@3.3.6` — the actual 2018 attack — is allowed by this layer,
+  because the malware lived in a dependency rather than in the package named on the
+  command line. **Accepted — the delegation to Socket Firewall is verified, not assumed:**
+  its proxy screens every fetch at any depth of the resolved tree, and the 2018 payload
+  (`flatmap-stream`) is in its confirmed-malware feed. Two residuals accepted with it: the
+  free tier only warns on AI-detected-but-unconfirmed malware, and locally cached
+  artifacts generate no fetch to screen.
 - **Non-registry specs are unscreened.** `user/repo`, `github:user/repo`, `file:` and
   tarball URLs skip typosquat, age and OSV entirely, because none of those checks have a
-  registry name to work with. The command is still forced through `sfw`, and the spec is
-  logged, but an agent told "no" on a name can retry as `user/name` and clear all three.
-  Blocking the form outright would break installing from a fork, which is ordinary work.
-- **Container and Homebrew installs are ungated**, deliberately — `sfw` can't reach inside
-  a container, and Homebrew formulas live in a curated repo rather than an open registry.
+  registry name to work with. Blocking the form outright would break installing from a
+  fork, which is ordinary work. **Backlog: SD-10** — an agent told "no" on a name and
+  retrying as `user/name` is precisely this guard's stated core threat, and the block log
+  already holds the state to catch the retry without touching legitimate forks.
+- **Container and Homebrew installs are ungated.** Three dispositions. Homebrew-core
+  formulas: **accepted** — human maintainer review, 2FA, and CI audits are verified
+  current, and a hallucinated core name simply errors. Third-party taps: **backlog SD-12**
+  — arbitrary Ruby with user privileges, a real 2026 incident (Trivy's compromised tap),
+  and Homebrew ≥6 closes it with tap trust, so this is a version check rather than guard
+  code. Installs the parser can already see wrapped in `docker run`/`exec`: **backlog
+  SD-15**. Installs genuinely inside a container or a Dockerfile: **accepted** — `sfw`
+  cannot reach them, and the blast radius stays in the container unless bind mounts widen
+  it.
 
 ## The main-branch guard
 
@@ -178,9 +208,10 @@ stopping safe.
 
 Re-run `docs/VERIFICATION-PROMPT.md` **only** when `safe-install-check.js` changes
 materially — a new package manager, a new command-runner class, a parser change — and
-scope it to what changed. The limits above are **accepted**, not a backlog. The threat
-model is an agent that is careless, not malicious; re-opening a documented limit needs a
-new threat, not another round.
+scope it to what changed. The honest limits each carry a disposition: **Backlog** items
+live in `.planning/TRIAGE.md` and get done when their trigger fires; **Accepted** items
+are not a backlog, and re-opening one needs a new threat, not another round. The threat
+model is an agent that is careless, not malicious.
 
 ## Provenance
 
@@ -199,4 +230,4 @@ every layer via a stray `--`, a `screen -dm` form the parser had no handler for,
 ANSI-C encoding the pre-filter could not see through, and a hook timeout that failed open
 on wide installs.
 
-**The rounds are finished.** See "Maintenance, not audit" below.
+**The rounds are finished.** See "Maintenance, not audit" above.
