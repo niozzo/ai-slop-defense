@@ -25,7 +25,8 @@ different name after being told no.
 | `hooks/safe-install-popular-packages.json` | ~380 popular npm names, the typosquat reference set. |
 | `hooks/safe-install-typosquat-allow.json` | Your escape hatch for legitimate names that look like squats. |
 | `hooks/sfw-aliases.zsh` | Routes *your own terminal's* installs through Socket Firewall too. |
-| `tests/` | 351-case regression suite, multi-line suite, meta-test, managed-parity check, ad-hoc prober. |
+| `hooks/main-branch-guard.sh` | Second guard: keeps an agent from pushing to `main` or merging its own PR. See below. |
+| `tests/` | 351-case install suite, multi-line suite, meta-test, managed-parity check, 52-case main-branch-guard suite, ad-hoc prober. |
 | `docs/SLOPSQUAT-DEFENSE.md` | The guide. Written for a human to read start to finish, with an agent quick-reference. |
 | `docs/COMPUTER-LEVEL-INSTALL.md` | Promoting the guard to root-owned, un-overridable policy. |
 | `docs/VERIFICATION-PROMPT.md` | A prompt for a fresh agent session to audit the whole thing adversarially. |
@@ -94,7 +95,8 @@ bash tests/runner.sh --fast                 # the other 340, offline
 bash tests/runner-multiline.sh              # line-continuation / heredoc shapes
 bash tests/meta-test.sh                     # suite fails in BOTH directions
 bash tests/check-fastpath-vocabulary.sh     # fast path covers the checker's vocabulary
-bash tests/check-managed-parity.sh          # repo / live / root-owned all agree
+bash tests/main-branch-guard-cases.sh       # 52 cases for the second guard
+bash tests/check-managed-parity.sh          # repo / live / root-owned agree; runs both guards
 ```
 
 Three things worth knowing about the harness. It keeps command strings **inside files**,
@@ -138,6 +140,34 @@ understanding what it was protecting.
   Blocking the form outright would break installing from a fork, which is ordinary work.
 - **Container and Homebrew installs are ungated**, deliberately — `sfw` can't reach inside
   a container, and Homebrew formulas live in a curated repo rather than an open registry.
+
+## The main-branch guard
+
+A second, smaller guard ships from this repo: `hooks/main-branch-guard.sh`. Different
+threat, same shape — an agent doing something careless and hard to undo, caught at the
+`PreToolUse`/`Bash` boundary.
+
+It refuses `gh pr merge` (merging is the human's call), `git push --all`/`--mirror`, any
+refspec push targeting `main`/`master`, a bare `git push` while HEAD is on main,
+`git -C <dir> push` into a checkout it cannot inspect, deleting the remote `main`, and
+`gh api` writes to the `main`/`master` ref. Deleting a *non-main* remote branch while
+standing on main is explicitly allowed — that is the everyday cleanup after a merge, and
+refusing it is what sent an agent looking for an unguarded route in the first place.
+
+**It is user-level only, deliberately.** The managed root-owned layer exists because a
+project's `"disableAllHooks": true` switches off user-level hooks — catastrophic for the
+install guard, much less so here. The git protections in `~/.claude/settings.json` are
+**permission deny rules, not hooks**; permissions merge across scopes and a project cannot
+remove a user-level deny, so `git push origin main`, `git push -f` and `git branch -D main`
+stay blocked with every hook off. Only what the hook adds over static matching rides on
+the hook itself. `check-managed-parity.sh` states that absence out loud rather than
+letting "not promoted" and "silently missing" look the same in a diff.
+
+Honest limits are in the file header. The short version: it reads the branch of its own
+working directory (so `cd /other-repo && git push` is not resolved), and rule 7 covers the
+REST ref endpoints — `gh api graphql`, raw `curl` with a token, and the web UI are all
+still open. The point is to cover the tool sitting right next to a refused `git push`, not
+to seal every route.
 
 ## Maintenance, not audit
 

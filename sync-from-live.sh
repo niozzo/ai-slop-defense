@@ -13,12 +13,12 @@ CL="$HOME/.claude"
 
 cp "$CL/hooks/safe-install-guard.sh" "$CL/hooks/safe-install-check.js" \
    "$CL/hooks/safe-install-popular-packages.json" "$CL/hooks/safe-install-typosquat-allow.json" \
-   "$CL/hooks/sfw-aliases.zsh" "$REPO/hooks/"
+   "$CL/hooks/sfw-aliases.zsh" "$CL/hooks/main-branch-guard.sh" "$REPO/hooks/"
 
 cp "$CL/hooks/tests/runner.sh" "$CL/hooks/tests/runner-multiline.sh" \
    "$CL/hooks/tests/meta-test.sh" "$CL/hooks/tests/probe.sh" \
    "$CL/hooks/tests/check-managed-parity.sh" "$CL/hooks/tests/check-fastpath-vocabulary.sh" \
-   "$CL/hooks/tests/cases-multiline.txt" "$REPO/tests/"
+   "$CL/hooks/tests/cases-multiline.txt" "$CL/hooks/tests/main-branch-guard-cases.sh" "$REPO/tests/"
 
 cp "$CL/SLOPSQUAT-DEFENSE.md" "$REPO/docs/"
 cp "$CL/hooks/COMPUTER-LEVEL-INSTALL.md" "$CL/hooks/VERIFICATION-PROMPT.md" "$REPO/docs/"
