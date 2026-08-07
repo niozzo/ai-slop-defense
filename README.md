@@ -39,6 +39,11 @@ different name after being told no.
 - [Socket Firewall](https://socket.dev) (`sfw`) on `PATH` — it proxies the registry and
   refuses known-malicious packages
 - `node` and `jq`
+- **npm ≤ 11 for now.** npm 12 changed `npm view --json` to always return an array, and
+  the release-age lookup reads it as an object — an array parses, yields no version keys,
+  and the age *and* OSV-malware checks are skipped with no output. Verified 2026-08-06
+  against stub binaries. Fix is booked as SD-18 in `.planning/TRIAGE.md` and is a
+  prerequisite for upgrading.
 
 ## Install
 

@@ -4,7 +4,7 @@ Deferred work for this repo. Every item carries a **trigger**: the thing that ha
 before it is worth doing. An item with no fired trigger is not a todo, it is a breadcrumb —
 the point is that the trade-off gets reconsidered on evidence rather than on mood.
 
-Items use the **`SD-xx`** namespace. **New items allocate from `next_id: SD-18`** — bump it
+Items use the **`SD-xx`** namespace. **New items allocate from `next_id: SD-19`** — bump it
 here rather than eyeballing the highest ID.
 
 ---
@@ -169,20 +169,51 @@ with your keys — the README's stated worst case. The user config is `~/.npmrc`
 value is npm's built-in default rather than a local override, so nothing here is fighting
 the upgrade.
 
-Two routes, and they are **not** equivalent in cost:
+**The original item's "Zero maintenance cost … composes with every layer already here"
+framing does not survive contact with the actual v12.0.0 changelog and this machine's
+repos.** SD-07 is therefore **NOT actionable as written** and is blocked on SD-18 below.
+Three independent blockers, in the order they bite:
 
-- **`npm install -g npm@12`** — inherits the vendor default wholesale. The "zero
-  maintenance cost" framing in the original item holds for this route.
-- **`ignore-scripts=true` in `~/.npmrc`** — gets the single most valuable half of v12's
-  behaviour today, without a major-version bump. **But this is not free**, and the
-  original item's "zero maintenance cost" does not survive contact with it: any package
-  with a legitimate build step (native modules, `esbuild`, `sharp`, husky) silently fails
-  to build, and the failure mode is confusing rather than loud. Flagged rather than
-  recommended.
+**1. npm 12 does not run on this machine's Node.** v12.0.0 (2026-07-08) supports
+`^22.22.2 || ^24.15.0 || >=26.0.0`. This machine runs **Node v22.18.0** — below the
+22.x floor. npm 12 requires a Node bump first, which is a second major upgrade with its
+own blast radius, not a free-standing config change.
 
-Both are machine-level changes to a running machine, so both are held for an explicit
-decision — the same posture `install.sh` takes when it prints the enforcement steps
-instead of performing them.
+**2. npm 12 would silently disable this guard's own age and malware checks.** The v12
+breaking-change list includes *"npm view --json now always returns an array."*
+`fetchTimes()` (`safe-install-check.js:1507-1514`) returns whatever parses as long as
+`typeof === 'object'` — and an array satisfies that. Downstream, `Object.entries(times)`
+then walks array indices instead of version keys, so `judge` resolves to null, the
+function returns early, and the spec never reaches the OSV batch either. Verified with
+stub `npm` binaries on `PATH`, both runs offline: a brand-new package that today emits
+`BLOCK … release-age floor` emits **nothing at all** under the array shape — allow, no
+NOTE, no log line. Two of the three package checks off, silently. This is precisely the
+failure shape the repo exists to prevent ("a security control that looks green while
+never running"), arriving through a routine machine upgrade rather than an attack. Booked
+as **SD-18**, which is a hard prerequisite for SD-07.
+
+**3. The install-scripts default is real work, not a free win.** v12 blocks dependency
+lifecycle scripts unless the root package's `allowScripts` policy permits them, then
+wants `npm install-scripts approve` + `npm rebuild`. Measured across
+`~/Documents/GitHub`: **12 of 12 repos** carry `hasInstallScript` dependencies —
+`esbuild` and `fsevents` in all twelve, plus `sharp`, `onnxruntime-node`, `@swc/core`,
+`@playwright/browser-chromium`, `canvas`, `electron`, `keytar`, `bun`,
+`@vscode/vsce-sign`. Every one needs a per-repo approval pass. CI pins span Node 18–24,
+so local and CI would also diverge — and the Node 18 pin cannot run npm 12 at all.
+
+The `ignore-scripts=true` shortcut is worse, not better: it applies the same breakage
+with none of v12's approval mechanism to recover, and `esbuild`/`fsevents` in all twelve
+repos means it breaks essentially everything on the machine. **Not recommended.**
+
+**One genuine upside, recorded so it is not lost:** v12 also defaults `allow-git` and
+`allow-remote` to `none`, so git and user-supplied tarball-URL dependencies are refused
+unless explicitly enabled. That is README limit #6 — SD-10's territory — closed at the
+source by the vendor. It strengthens the case for eventually landing the upgrade; it does
+not change any of the three blockers above.
+
+| ID | Item | Source | Severity | Trigger | Rationale |
+|----|------|--------|----------|---------|-----------|
+| SD-18 | **Make `fetchTimes()` shape-tolerant before any npm 12 upgrade.** `npm view --json` returns an object on npm ≤11 and an array on ≥12; `fetchTimes()` (`safe-install-check.js:1507-1514`) accepts either because both are `typeof 'object'`, and the array form degrades to a silent no-check rather than an error. Fix direction: unwrap a single-element array before the object guard, and reject a shape carrying no parseable version keys by returning `null` instead of a truthy-but-useless map — `null` already routes to the existing "registry lookup failed" NOTE (`:1608`), so the failure becomes visible instead of silent. Add regression cases pinning BOTH shapes; the current suite pins neither, and its age-floor cases are network-tagged, so `--fast` stays green either way. Consider the same audit for any other `--json` reader if one is ever added. | SD-07 investigation 2026-08-06 (npm v12.0.0 breaking changes) | **must** | **Before** npm on this machine reaches 12.x — whichever comes first, an npm upgrade or the next `safe-install-check.js` change | The only item in this file that is a latent break rather than a missing feature: no attacker involved, no unusual command shape, just a routine `npm install -g npm@12` turning off the age floor and the OSV malware check with no output. It also inverts SD-07 — the "free threat-surface reduction" cannot be taken until this lands, because taking it removes more protection than it adds. Cheap to fix and cheap to pin. |
 
 ### SD-12 — VERIFIED: tap trust is not active, and there are two live third-party taps
 
@@ -196,9 +227,18 @@ surrealdb/tap
 ```
 
 Each is arbitrary Ruby executed with user privileges, which is exactly the shape the
-March 2026 Trivy tap compromise exploited. Upgrading brew is held for the same explicit
-decision as SD-07: a 5.x → 6.x major bump on a working machine is not a change to make as
-a side effect of a backlog sweep.
+March 2026 Trivy tap compromise exploited. The 6.0.0 release notes confirm the mechanism
+rather than only the version number: Tap-Trust documentation, untrusted-bundle and
+untrusted-cleanup handling, trust warnings in completion, and trust lists pinned to
+remotes.
+
+**Unlike SD-07, this one holds up under blast-radius review.** Homebrew is not in the
+Node toolchain, so none of the twelve npm repos are touched, and `brew update` moves the
+brew tool and formula definitions *without* upgrading installed packages (`brew upgrade`
+is the one that does that). The observable change is scoped to the two taps above needing
+an explicit `brew trust`, plus the general Homebrew 6 deprecations. It stays held only
+because a 5.x → 6.x bump on a working machine is the owner's call to time, not a change
+to make as a side effect of a backlog sweep.
 
 ---
 
