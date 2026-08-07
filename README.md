@@ -30,7 +30,8 @@ different name after being told no.
 | `docs/SLOPSQUAT-DEFENSE.md` | The guide. Written for a human to read start to finish, with an agent quick-reference. |
 | `docs/COMPUTER-LEVEL-INSTALL.md` | Promoting the guard to root-owned, un-overridable policy. |
 | `docs/VERIFICATION-PROMPT.md` | A prompt for a fresh agent session to audit the whole thing adversarially. |
-| `.planning/TRIAGE.md` | The backlog. Every deferred item with the trigger that makes it worth doing, including the dispositions of the honest limits below. |
+| `.planning/TRIAGE.md` | The backlog. Opens with a "START HERE" state snapshot, then every deferred item with the trigger that makes it worth doing, including the dispositions of the honest limits below. |
+| `docs/DOWNSTREAM-HANDOFF.md` | Re-vendor briefing for the consumer that hash-pins the two hook files. Regenerate after any change to them. |
 | `install.sh` / `sync-from-live.sh` | Deploy repo → machine, and pull machine → repo. |
 
 ## Requirements
