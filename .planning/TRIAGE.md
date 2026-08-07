@@ -4,8 +4,44 @@ Deferred work for this repo. Every item carries a **trigger**: the thing that ha
 before it is worth doing. An item with no fired trigger is not a todo, it is a breadcrumb —
 the point is that the trade-off gets reconsidered on evidence rather than on mood.
 
-Items use the **`SD-xx`** namespace. **New items allocate from `next_id: SD-21`** — bump it
+Items use the **`SD-xx`** namespace. **New items allocate from `next_id: SD-25`** — bump it
 here rather than eyeballing the highest ID.
+
+---
+
+## START HERE — state as of 2026-08-06
+
+Everything below this section is backlog. This section is orientation: where the machine
+and the repo actually are, so a future session does not have to reconstruct it.
+
+**Repo:** `main` at `0d8dae3`, no other branches. Rounds 1–6 complete, no further round
+scheduled. Suites: `runner.sh` 386/0 (11 network), `runner-multiline.sh` 13/0,
+`meta-test.sh` red in both directions, plus `check-fastpath-vocabulary.sh`,
+`check-npm-view-shape.sh` (7), `check-internal-error.sh` (3),
+`main-branch-guard-cases.sh` (52).
+
+**Machine:** deployed and promoted. `check-managed-parity.sh` is green across all five
+sections — repo, `~/.claude`, and the root-owned copy under
+`/Library/Application Support/ClaudeCode` are identical, and the root-owned copy passes
+all 386 cases standing alone. **If you change a hook, you must re-run `bash install.sh`
+AND re-promote with the sudo lines in `docs/COMPUTER-LEVEL-INSTALL.md`** — otherwise the
+root-owned floor keeps enforcing the previous version. Parity is what catches that.
+
+**Downstream:** a consumer vendors `safe-install-check.js` + `safe-install-guard.sh`
+verbatim and hash-pins them. `docs/DOWNSTREAM-HANDOFF.md` is the re-vendor briefing for
+the state at `0d8dae3`; regenerate it after any change to those two files.
+
+**Pending human actions, not code:**
+
+| | Status |
+|---|---|
+| `brew update` (5.1.6 → 6.x, activates tap trust — SD-12) | **open**, recommended, low risk |
+| npm 10.9.3 → 12 (SD-07) | **do not**, blocked on Node ≥22.22.2 + `allowScripts` across 12 repos |
+
+**Highest-value item left in the backlog: SD-02** (PyPI typosquat parity). It is the
+largest documented gap, has the hardest evidence behind it (109 of 127 universal
+hallucinations were PyPI names), and is already scoped to a bounded four-point delta with
+the PEP 503 normalization trap named. Everything else is smaller or evidence-gated.
 
 ---
 
@@ -378,10 +414,10 @@ must-block case, which the round's own rules forbid. `bash <(sed …)` is now pi
 
 ### Not fixed this round
 
-The availability/budget cluster was explicitly out of scope and remains open: the
-POOL_SIZE verdict inversion, the unclamped `SAFE_INSTALL_BUDGET_MS`, and the wall-time
-headroom question. Also noted and **not** fixed, since it is a latent rather than live
-gap: `emitVocabulary()` is a hand-written literal spliced with the real
+The availability/budget cluster was explicitly out of scope and remains open — now booked
+as **SD-22, SD-23 and SD-24** below rather than left as prose, since "a later round" with
+no ID is how work gets lost. Also noted and **not** fixed, since it is a latent rather
+than live gap: `emitVocabulary()` is a hand-written literal spliced with the real
 `FETCHERS`/`INTERPRETERS`/`PREFIX_*` sets, while head dispatch is a separate ladder of
 `head === '…'` comparisons — so the "generated" vocabulary mirrors a list someone must
 remember to update, not the dispatch itself. A future `head === 'gradle'` would be
@@ -390,6 +426,29 @@ silently unguarded with every test green. Booked below.
 | ID | Item | Source | Severity | Trigger | Rationale |
 |----|------|--------|----------|---------|-----------|
 | SD-21 | **Derive the emitted vocabulary from the dispatch, not from a parallel list.** `emitVocabulary()` splices the real `FETCHERS`/`INTERPRETERS`/`PREFIX_*` sets with a hand-written literal array covering every `head === '…'` branch. The fast-path pattern is therefore generated from a list that mirrors the dispatch rather than from the dispatch itself, so a new manager branch is unguarded with every suite green — the exact shape `check-fastpath-vocabulary.sh` exists to prevent, one level up from where it looks. Fix direction: hoist the head-dispatch names into a single exported table that both the ladder and `emitVocabulary()` read, so adding a manager cannot miss the filter. Downstream re-derives its pattern from `--emit-vocabulary`, so the emitted SET must not change when this lands — only its provenance. | round 6, noted while fixing A1 | should | Next time a package manager or command-runner head is added to `safe-install-check.js` | Round 6's headline finding was the fourth "parser correct, never invoked" in four rounds. Every one of them was the dispatch layer being narrower than the parser. This is the last structural place that shape can still originate, and it is the only one the existing test cannot see. | 
+
+---
+
+## The availability / budget cluster — deferred from round 6
+
+Three items sharing one root: what the guard does when the *network* degrades, rather than
+when the command is clever. Round 6 scoped them out explicitly. Booked here with their
+provenance so a future session does not have to rediscover them.
+
+**Provenance, so this is not over-trusted:** SD-22's mechanism was read out of the code and
+confirmed. SD-23 was confirmed at the one line involved. SD-24's "~14.2s of a 20s timeout"
+came from the round-6 brief and was **not** independently measured here — measure it before
+acting on it.
+
+| ID | Item | Source | Severity | Trigger | Rationale |
+|----|------|--------|----------|---------|-----------|
+| SD-22 | **The verdict inverts on a degraded registry, and FEWER packages get the weaker treatment.** Two different "we did not screen this" outcomes exist and they disagree. `pool()` distinguishes `null` (worker ran, lookup failed) from `undefined` (worker never ran, budget gone): `undefined` pushes to `unverified` and BLOCKS, `null` emits a NOTE and allows. With `POOL_SIZE = 8`, every worker in an install naming ≤8 packages launches before any budget is consumed, so on a dead registry they all return `null` — all notes, install allowed. At ≥9 the ninth waits, the budget expires, and it hard-blocks. So `sfw npm install a b c` sails through a registry outage that would block the same install with nine names. Fix direction: decide deliberately which way "looked and failed" should fall and make both paths agree; if fail-open is kept, document it beside the budget's fail-closed behaviour, because the README currently documents only the strict half. | round 6 brief; mechanism confirmed against the pool/phase code | **should** | Next `safe-install-check.js` change, OR first guard-log evidence of a registry-failure NOTE on a real install | The README's headline claim is that anything the budget cannot cover "is reported and blocked rather than quietly allowed". True for exhaustion, false for failure — and the common case, a handful of packages, takes the quiet path. This is a correctness statement about the docs as much as the code. |
+| SD-23 | **`SAFE_INSTALL_BUDGET_MS` is unclamped.** `Number(process.env.SAFE_INSTALL_BUDGET_MS \|\| 14000)` with no ceiling. Set above the registered 20s hook timeout and the hook is killed mid-flight, which Claude Code treats as *no hook at all* — the exact silent fail-open round 5 closed, reachable by one env var. Why `could` and not `should`: it is read from the hook's own environment (what `claude` was launched with), never from the agent's command string, so an agent cannot set it; and `check-managed-parity.sh` does assert budget < timeout, but only for the DEFAULT, not for an override. Fix direction: clamp to a safe fraction of the registered timeout and NOTE when a supplied value is clamped, so a human who sets it wrong finds out instead of silently losing enforcement. | round 6 brief; confirmed at the declaration | could | Next `safe-install-check.js` change | A human-only footgun rather than an agent-reachable bypass, which is exactly why it is not `should`. But the failure mode is total and silent, and the fix is one clamp plus one note. |
+| SD-24 | **Wall-time headroom between budget and hook timeout is unmeasured here.** The brief reports ~14.2s of real wall time against a 20s registered timeout, leaving ~5.8s for node start, parse and teardown. Not reproduced in this session. Fix direction: measure the true worst case — the widest install the block message itself recommends, cold node, slow network — then either confirm the margin or lower `BUDGET_MS`. `--emit-budget` exists so this stays checkable, and parity already asserts the ordering. | round 6 brief, **unverified** | could | Before raising `BUDGET_MS`, or if a hook-timeout kill is ever observed | The only item here that is a measurement rather than a defect. Recorded so the number is not mistaken for established fact: it is a claim from a brief, and this file's convention is that trade-offs get reconsidered on evidence. |
+
+---
+
+## Not carried here
 
 **Bringing `main-branch-guard.sh` under version control** is not a backlog item — it is the work
 on branch `feat/main-branch-guard-vc` (PR #2, commit `e9ab3ff`), which widened this repo's framing
