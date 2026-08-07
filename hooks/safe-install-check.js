@@ -1504,12 +1504,32 @@ function pool(items, limit, worker) {
   });
 }
 
+// The registry's answer must be a MAP of version -> ISO date. Everything downstream
+// (`newestAged`, the judge selection, the OSV query list) reads it that way, and every one
+// of those readers degrades to SILENCE rather than to an error when handed a different
+// shape — which is the worst possible failure mode for a check that is supposed to block.
+//
+// npm 12 made that concrete: `npm view --json` now ALWAYS returns an array, where npm <=11
+// returned a bare object for a single package. An array satisfies `typeof === 'object'`, so
+// the old guard accepted it, `Object.entries` then walked array indices instead of version
+// keys, `judge` resolved to null, and the spec returned before ever reaching the OSV batch.
+// Result: a routine `npm install -g npm@12` on the host machine silently switched off BOTH
+// the release-age floor and the known-malware check, with no block, no note and no log line.
+// No attacker, no unusual command — just a version bump. Hence: unwrap the single-element
+// array form, and treat any shape that is not a usable map as a FAILED lookup, so it routes
+// to the existing "registry lookup failed" note instead of vanishing. [SD-18]
+const isUsableTimes = (t) => !!t
+  && typeof t === 'object'
+  && !Array.isArray(t)
+  && Object.keys(t).some((k) => k !== 'modified' && k !== 'created');
+
 async function fetchTimes(name) {
   const o = await execFileAsync('npm', ['view', name, 'time', '--json'], Math.min(15000, budgetLeft()));
   if (!o) return null;
   try {
-    const times = JSON.parse(o);
-    return times && typeof times === 'object' ? times : null;
+    let times = JSON.parse(o);
+    if (Array.isArray(times)) times = times.length === 1 ? times[0] : null;
+    return isUsableTimes(times) ? times : null;
   } catch { return null; }
 }
 const isStable = (v) => /^\d+\.\d+\.\d+$/.test(v);
@@ -1620,7 +1640,15 @@ async function checkPackages(specs) {
       }
       judge = newest;
     }
-    if (!judge || !times[judge]) return;
+    // Sibling of the shape guard in fetchTimes: the lookup succeeded and the map is
+    // usable, but no STABLE version could be picked to judge (prerelease-only packages
+    // reach this). Returning silently here skipped the age floor and dropped the spec
+    // before the OSV batch, leaving no trace at all — same silent-skip shape, different
+    // cause. Say so instead. [SD-18]
+    if (!judge || !times[judge]) {
+      note(`the registry returned no stable release date to judge for "${name}" — the release-age and known-malware checks were SKIPPED for it. Typosquat screening still applied. Treat this install as unverified.`);
+      return;
+    }
 
     let target = judge, rewrite = null;
     const ageMs = Date.now() - Date.parse(times[judge]);

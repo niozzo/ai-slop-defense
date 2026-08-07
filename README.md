@@ -26,7 +26,7 @@ different name after being told no.
 | `hooks/safe-install-typosquat-allow.json` | Your escape hatch for legitimate names that look like squats. |
 | `hooks/sfw-aliases.zsh` | Routes *your own terminal's* installs through Socket Firewall too. |
 | `hooks/main-branch-guard.sh` | Second guard: keeps an agent from pushing to `main` or merging its own PR. See below. |
-| `tests/` | 351-case install suite, multi-line suite, meta-test, managed-parity check, 52-case main-branch-guard suite, ad-hoc prober. |
+| `tests/` | 351-case install suite, multi-line suite, meta-test, fast-path and `npm view` shape checks, managed-parity check, 52-case main-branch-guard suite, ad-hoc prober. |
 | `docs/SLOPSQUAT-DEFENSE.md` | The guide. Written for a human to read start to finish, with an agent quick-reference. |
 | `docs/COMPUTER-LEVEL-INSTALL.md` | Promoting the guard to root-owned, un-overridable policy. |
 | `docs/VERIFICATION-PROMPT.md` | A prompt for a fresh agent session to audit the whole thing adversarially. |
@@ -39,11 +39,13 @@ different name after being told no.
 - [Socket Firewall](https://socket.dev) (`sfw`) on `PATH` — it proxies the registry and
   refuses known-malicious packages
 - `node` and `jq`
-- **npm ≤ 11 for now.** npm 12 changed `npm view --json` to always return an array, and
-  the release-age lookup reads it as an object — an array parses, yields no version keys,
-  and the age *and* OSV-malware checks are skipped with no output. Verified 2026-08-06
-  against stub binaries. Fix is booked as SD-18 in `.planning/TRIAGE.md` and is a
-  prerequisite for upgrading.
+- Any `npm`. npm 12 changed `npm view --json` to always return an array where earlier
+  versions returned an object, and the release-age lookup reads that answer as a map —
+  an array parsed, yielded no version keys, and switched off the age *and* OSV-malware
+  checks with no output at all. Both shapes are handled and pinned by
+  `tests/check-npm-view-shape.sh`. Note this was a *silent* break: a routine version bump
+  disabling two checks, discovered by reading the changelog rather than by any test going
+  red, which is why that test now exists.
 
 ## Install
 
@@ -114,6 +116,7 @@ bash tests/runner.sh --fast                 # the other 340, offline
 bash tests/runner-multiline.sh              # line-continuation / heredoc shapes
 bash tests/meta-test.sh                     # suite fails in BOTH directions
 bash tests/check-fastpath-vocabulary.sh     # fast path covers the checker's vocabulary
+bash tests/check-npm-view-shape.sh          # age lookup survives both `npm view --json` shapes
 bash tests/main-branch-guard-cases.sh       # 52 cases for the second guard
 bash tests/check-managed-parity.sh          # repo / live / root-owned agree; runs both guards
 ```
