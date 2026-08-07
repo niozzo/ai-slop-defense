@@ -26,6 +26,10 @@
 #   3. unusable shapes              -> a NOTE, never silence
 # Case 2 is the regression. Case 3 is the principle behind it: a lookup that cannot be
 # read must be reported as unverified, not treated as a pass.
+#
+# A final case covers what the refusal then OFFERS (SD-01): the newest sufficiently-aged
+# version, named in the block message so the agent's first retry works. Same subject —
+# what the checker makes of the registry's answer — and equally silent when wrong.
 set -u
 
 CHECKER="${CHECKER:-$HOME/.claude/hooks/safe-install-check.js}"
@@ -48,7 +52,10 @@ make_stub() {
   mkdir -p "$dir"
   printf '%s\n' "$2" > "$dir/payload.json"
   printf '#!/usr/bin/env bash\ncat "$(dirname "$0")/payload.json"\n' > "$dir/npm"
-  chmod +x "$dir/npm"
+  # OSV is reached only by the rewrite case below (the others resolve on age first), but
+  # stubbing it unconditionally keeps every case offline and deterministic.
+  printf '#!/usr/bin/env bash\nprintf %%s "{\\"results\\":[{},{},{},{},{}]}"\n' > "$dir/curl"
+  chmod +x "$dir/npm" "$dir/curl"
   printf '%s' "$dir"
 }
 
@@ -98,6 +105,36 @@ expect "empty array is unreadable, not a pass"               "$d_mt"    note
 expect "multi-element array is unreadable, not a pass"       "$d_multi" note
 expect "bare scalar is unreadable, not a pass"               "$d_scal"  note
 expect "metadata-only map has no version to judge"           "$d_meta"  note
+
+# --- the rewrite the block message offers (SD-01) --------------------------------
+# Reading the registry answer correctly is only half the job; the other half is what the
+# refusal then tells the agent to do. A bare "too fresh" forces an allowlist edit or a
+# switched-off guard, so the message names the newest SUFFICIENTLY-AGED version and the
+# agent's first retry succeeds. That behaviour shipped, but nothing pinned it -- the
+# suite's age cases are network-tagged and assert only the exit code, never the version
+# offered. Picking the wrong one is silent: too new re-blocks on the retry, too old
+# needlessly downgrades, and either way the guard looks like it is working.
+OLD_D="2020-01-01T00:00:00.000Z"
+MID_D="2021-06-01T00:00:00.000Z"
+THREE="{\"created\":\"$OLD_D\",\"modified\":\"$NOW\",\"1.0.0\":\"$OLD_D\",\"1.2.3\":\"$MID_D\",\"9.9.9\":\"$NOW\"}"
+d_rw="$(make_stub rewrite "$THREE")"
+
+out_rw="$(run_with_stub "$d_rw")"
+case "$out_rw" in
+  BLOCK*'`left-pad@1.2.3`'*)
+    printf 'PASS  [block]\tthe refusal offers the newest sufficiently-aged version\n' ;;
+  BLOCK*'`left-pad@1.0.0`'*)
+    printf 'FAIL  the refusal offers 1.0.0 — the OLDEST passing version, not the newest\n'
+    fail=1 ;;
+  BLOCK*)
+    printf 'FAIL  the refusal names no pinned retry, so the agent has nothing to act on\n'
+    printf '        %s\n' "$out_rw"
+    fail=1 ;;
+  *)
+    printf 'FAIL  a too-fresh newest release was not refused at all\n'
+    printf '        %s\n' "${out_rw:-(no output — and no output is ALLOW)}"
+    fail=1 ;;
+esac
 
 echo
 if [ "$fail" -eq 0 ]; then

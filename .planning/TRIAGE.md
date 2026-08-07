@@ -39,7 +39,7 @@ architecture.** Read them that way.
 
 | ID | Item | Source | Severity | Trigger | Rationale |
 |----|------|--------|----------|---------|-----------|
-| SD-01 | **Safe-version rewrite instead of a bare block.** attach-guard resolves candidate versions on an unpinned install and offers the newest *passing* one as a rewrite (`npm install axios` → `axios@1.7.9`) rather than refusing. Ours is binary allow/block, so a legitimate package that trips the release-age floor forces either an allowlist edit or a switched-off guard. Fix direction: on an age-only or score-only failure where an older passing version exists, emit the pinned rewrite inside the block message so the agent retries correctly on the first bounce. | attach-guard | should | Next `safe-install-check.js` change, OR the first time the age floor blocks a package that was actually wanted | The README's own adoption argument — "a guard that blocks PR bodies gets switched off, which is worse" — applies to the happy path too. Highest-value graft in the sweep: turns the guard from a gate into an assistant while weakening no check. |
+| SD-01 | ✅ **RESOLVED 2026-08-06 — already implemented; the gap was coverage, not behaviour.** See "Landed" below. **Safe-version rewrite instead of a bare block.** attach-guard resolves candidate versions on an unpinned install and offers the newest *passing* one as a rewrite (`npm install axios` → `axios@1.7.9`) rather than refusing. Ours is binary allow/block, so a legitimate package that trips the release-age floor forces either an allowlist edit or a switched-off guard. Fix direction: on an age-only or score-only failure where an older passing version exists, emit the pinned rewrite inside the block message so the agent retries correctly on the first bounce. | attach-guard | should | Next `safe-install-check.js` change, OR the first time the age floor blocks a package that was actually wanted | The README's own adoption argument — "a guard that blocks PR bodies gets switched off, which is worse" — applies to the happy path too. Highest-value graft in the sweep: turns the guard from a gate into an assistant while weakening no check. |
 | SD-04 | **Gray-band verdict instead of binary.** attach-guard scores 0–100 with a hard deny below 50 and a 50–70 gray band that asks rather than refuses. A third "ask the human" tier would handle the borderline-but-legitimate package without an allowlist edit. | attach-guard | could | **Watch `hooks/safe-install-typosquat-allow.json`.** That file accumulating entries IS the signal that binary is too blunt. No other trigger. | Deliberately not adopted now: the allowlist is near-empty, which means binary is fitting the traffic. A gray band buys a scoring model, a threshold to tune and a new prompt path. Paying that before the allowlist shows strain is premature. |
 
 ### Ecosystem parity — the documented largest gap
@@ -239,6 +239,50 @@ is the one that does that). The observable change is scoped to the two taps abov
 an explicit `brew trust`, plus the general Homebrew 6 deprecations. It stays held only
 because a 5.x → 6.x bump on a working machine is the owner's call to time, not a change
 to make as a side effect of a backlog sweep.
+
+---
+
+## Landed 2026-08-06 — SD-18, SD-17, SD-01
+
+One opening of `safe-install-check.js`, per this file's batching rule. All three are the
+same idea from different angles: **make sure a verdict the guard reached actually
+arrives.** None adds a new check, and none changes the verdict on any existing path.
+
+**SD-18 — `npm view --json` shape tolerance.** `fetchTimes()` now unwraps the
+single-element array npm 12 returns, and treats any answer that is not a usable version
+map as a *failed* lookup so it routes to the existing note instead of vanishing. A second
+silent skip found alongside it — a readable map with no stable version to judge, which
+prerelease-only packages hit — now notes rather than returning quietly. Pinned by
+`tests/check-npm-view-shape.sh`; 4 of its 6 shape cases fail against the pre-fix checker,
+every one as silence.
+
+**SD-17 — internal errors keep what was already decided.** The run block flushes `out`
+before exiting and adds a note that the run was cut short; `safe-install-guard.sh` now
+captures the checker's exit code instead of discarding it with stderr, and logs a
+non-zero one. The fail-open itself is deliberately unchanged. Pinned by
+`tests/check-internal-error.sh`, which injects a throw into a copy of the checker the way
+`meta-test.sh` builds broken guards. End-to-end, the pre-fix guard **exited 0** on a
+crash mid-run — the install allowed outright — where it now exits 2.
+
+**SD-01 — resolved as already-implemented.** The fix direction (offer the newest passing
+version as a pinned rewrite on an age failure, rather than refusing flat) was *already
+shipped*: `safe-install-check.js` computes `newestAged()` and the block message says
+`re-run pinned as \`<name>@<version>\``. Verified offline with stubbed `npm`/`curl`
+against a package with two aged releases and one fresh one — it correctly offers the
+newest aged version, not the oldest. **The competitive sweep read our code as
+"binary allow/block" and that was wrong.**
+
+What genuinely remained was that nothing pinned it: the suite's age cases are
+network-tagged and assert only the exit code, never which version is offered. Choosing
+wrong is silent in both directions — too new re-blocks on the retry, too old needlessly
+downgrades — so a case now pins it. The parts of SD-01 still not done are deliberate: the
+typosquat refusal names the intended package but no version (there is no "passing
+version" of a squat), the malware refusal offers nothing by design, and "score-only
+failure" presumes a scoring model that does not exist here and belongs to SD-04.
+
+Not done and still open from the same batch: **SD-02** (PyPI parity), **SD-10**
+(retry-escalation screen), **SD-11** (read agent-executed scripts), **SD-13**
+(opaque-runner telemetry), **SD-16** (test hygiene).
 
 ---
 
