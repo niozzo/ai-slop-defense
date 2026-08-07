@@ -35,7 +35,11 @@ REPO="${SLOP_DEFENSE_REPO:-$HOME/Documents/GitHub/ai-slop-defense}"
 # separate is what lets section 3 stay honest instead of reporting permanent false drift.
 MANAGED_FILES="safe-install-guard.sh safe-install-check.js safe-install-popular-packages.json safe-install-typosquat-allow.json"
 USER_FILES="$MANAGED_FILES main-branch-guard.sh"
-TEST_FILES="runner.sh runner-multiline.sh meta-test.sh probe.sh check-managed-parity.sh check-fastpath-vocabulary.sh cases-multiline.txt main-branch-guard-cases.sh"
+# Enumerated rather than globbed, so a test file present in one copy and absent from the
+# other is a FAILURE rather than something neither side notices. The cost is that a new
+# test must be added here by hand — do it in the same commit that adds the test, or the
+# new file is unchecked for drift while this script reports OK.
+TEST_FILES="runner.sh runner-multiline.sh meta-test.sh probe.sh check-managed-parity.sh check-fastpath-vocabulary.sh check-npm-view-shape.sh check-internal-error.sh cases-multiline.txt main-branch-guard-cases.sh"
 NODE_BIN="$(command -v node || echo node)"
 TMPD="$(mktemp -d)"
 trap 'rm -rf "$TMPD"' EXIT

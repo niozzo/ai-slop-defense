@@ -4,7 +4,7 @@ Deferred work for this repo. Every item carries a **trigger**: the thing that ha
 before it is worth doing. An item with no fired trigger is not a todo, it is a breadcrumb —
 the point is that the trade-off gets reconsidered on evidence rather than on mood.
 
-Items use the **`SD-xx`** namespace. **New items allocate from `next_id: SD-19`** — bump it
+Items use the **`SD-xx`** namespace. **New items allocate from `next_id: SD-21`** — bump it
 here rather than eyeballing the highest ID.
 
 ---
@@ -283,6 +283,13 @@ failure" presumes a scoring model that does not exist here and belongs to SD-04.
 Not done and still open from the same batch: **SD-02** (PyPI parity), **SD-10**
 (retry-escalation screen), **SD-11** (read agent-executed scripts), **SD-13**
 (opaque-runner telemetry), **SD-16** (test hygiene).
+
+Two incidental findings from landing the above, both in `check-managed-parity.sh`:
+
+| ID | Item | Source | Severity | Trigger | Rationale |
+|----|------|--------|----------|---------|-----------|
+| SD-19 | **The unpushed-source-of-truth check passes silently on a branch with no upstream.** `check-managed-parity.sh` computes `ahead`/`behind` from `@{u}` with `|| echo 0` on failure (`:67-68`). On a branch that has never been pushed there is no `@{u}`, so both counts fall back to 0 and the script reports `OK repo is in sync with its remote` — the exact condition it exists to catch, reported as a pass. Observed 2026-08-06 on `chore/sd-05-07-12-config-audit`. Fix direction: distinguish "no upstream configured" from "zero commits ahead" — `git rev-parse --abbrev-ref --symbolic-full-name @{u}` failing should be its own FAIL with a distinct message, not a silent 0. | landing SD-17/SD-18 | should | Next time `check-managed-parity.sh` opens, or the first time work here happens on an unpushed branch again (i.e. now) | The commit that created this check was titled "check the repo is pushed, not just committed", and its own header calls out that an earlier version "ended up sitting unpushed". The check is one `|| echo 0` away from that same blind spot, on the most common shape — a fresh feature branch. Cheap, and the failure is silent by construction. |
+| SD-20 | **`TEST_FILES` is hand-maintained, so a new test is unchecked for drift while parity reports OK.** Fixed for the two tests added 2026-08-06 by adding them to the list, and the constraint is now commented at the definition — but the underlying shape (a hand-maintained list that must track a directory) is the same one `check-fastpath-vocabulary.sh` exists to prevent one layer down, where it is GENERATED rather than remembered. Fix direction: enumerate `tests/*.sh` + `tests/*.txt` from the repo and require each to exist in the live copy, keeping enumeration's fail-on-missing property without the hand maintenance. | landing SD-17/SD-18 | could | Next time a test file is added and someone forgets this list | Strictly lower severity than SD-19: forgetting costs unchecked drift on a test file, not a missed block. Recorded because "generated, not remembered" is already this repo's settled answer to exactly this problem elsewhere. |
 
 ---
 
