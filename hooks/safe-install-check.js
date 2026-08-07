@@ -31,9 +31,12 @@
  *   NOTE\t<info>             logged only, never blocks
  * No output = allow.
  *
- * Exit codes: 0 = processed. 1 = internal error -> hook treats as ALLOW (fail-open on
- * ambiguity, so this never wedges unrelated Bash calls; the static deny-list in
- * settings.json is the backstop).
+ * Exit codes: 0 = processed. 1 = the run did not complete (bad arguments, or an internal
+ * error). Non-zero still fails OPEN — this must never wedge unrelated Bash calls, and the
+ * static deny-list in settings.json is the backstop — but it is no longer SILENT: any
+ * verdict already determined is flushed to stdout before exiting, a NOTE records that the
+ * run was cut short, and the guard logs the non-zero exit. See the run block at the foot
+ * of this file for why. [SD-17]
  *
  * Privacy: prints package names, versions and advisory IDs only. Never registry
  * payloads, tokens, env values, or file contents.
@@ -1709,6 +1712,7 @@ async function checkPackages(specs) {
 // The package checks are async (concurrent lookups under a budget), so the run block is
 // too. Everything before them is pure parsing and stays synchronous.
 (async () => {
+  let internalError = false;
   try {
     analyzeCommand(rawCmd, 0, {});
     // Shell-native carriers are scanned over the WHOLE command rather than per stage: a
@@ -1717,8 +1721,22 @@ async function checkPackages(specs) {
     analyzeShellCarriers(rawCmd, 0);
     if (!out.some((l) => l.startsWith('BLOCK'))) await checkPackages(npmSpecs);
   } catch {
-    process.exit(1);                               // fail-open on internal error
+    // Failing OPEN on an internal error is deliberate and stays: wedging every Bash call
+    // on a checker bug is the worse failure, and the static deny-list in settings.json is
+    // the backstop. Two things about it did NOT stay.
+    //
+    // First, `out` was written only AFTER this block, so a throw arriving after the parser
+    // had already determined a BLOCK discarded that verdict too — the command ran on the
+    // strength of an unrelated later crash. A verdict the parser genuinely reached is not
+    // made less true by a subsequent failure, so flush what is already decided.
+    //
+    // Second, the fail-open was silent and therefore indistinguishable from "looked and
+    // found nothing" — no output, and no output is the hook's allow contract. That is
+    // exactly the shape the depth-8 boundary was changed away from in round 5, and the
+    // last place in this file where it survived. Say that something broke. [SD-17]
+    internalError = true;
+    note('the guard hit an internal error and did NOT finish analyzing this command. Any verdict above still stands; anything not reported was never reached, so treat this command as unverified rather than approved. If this repeats, the guard is broken and needs a human — do not work around it.');
   }
   if (out.length) process.stdout.write(out.join('\n') + '\n');
-  process.exit(0);
+  process.exit(internalError ? 1 : 0);
 })();

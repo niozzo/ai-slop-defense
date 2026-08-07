@@ -26,7 +26,7 @@ different name after being told no.
 | `hooks/safe-install-typosquat-allow.json` | Your escape hatch for legitimate names that look like squats. |
 | `hooks/sfw-aliases.zsh` | Routes *your own terminal's* installs through Socket Firewall too. |
 | `hooks/main-branch-guard.sh` | Second guard: keeps an agent from pushing to `main` or merging its own PR. See below. |
-| `tests/` | 351-case install suite, multi-line suite, meta-test, fast-path and `npm view` shape checks, managed-parity check, 52-case main-branch-guard suite, ad-hoc prober. |
+| `tests/` | 351-case install suite, multi-line suite, meta-test, fast-path / `npm view` shape / internal-error checks, managed-parity check, 52-case main-branch-guard suite, ad-hoc prober. |
 | `docs/SLOPSQUAT-DEFENSE.md` | The guide. Written for a human to read start to finish, with an agent quick-reference. |
 | `docs/COMPUTER-LEVEL-INSTALL.md` | Promoting the guard to root-owned, un-overridable policy. |
 | `docs/VERIFICATION-PROMPT.md` | A prompt for a fresh agent session to audit the whole thing adversarially. |
@@ -97,8 +97,10 @@ records below — it is architectural, since blocking every unknown head word wo
 every command — and it was measured on 2026-08-06 rather than assumed: `volta run`,
 `mise exec`, `op run`, `doppler run`, `direnv exec` and `dotenv -e … --` each pass an
 unrouted install of a distance-1 typosquat straight through. The third branch is an
-internal error, which exits fail-open and silently; that one is a real defect rather than
-a trade-off, and it is booked as SD-17.
+internal error. That one still fails open — a bug in the checker must not wedge every
+Bash call — but it no longer does so silently, and no longer discards a verdict the
+parser had already reached: before SD-17, a crash arriving after a BLOCK threw that BLOCK
+away with it, so the install proceeded on the strength of an unrelated later failure.
 
 The detector is a **parser, not a pattern match**. It lexes the command the way a shell
 would, splits it into statements and pipeline stages, unwraps the things that run other
@@ -117,6 +119,7 @@ bash tests/runner-multiline.sh              # line-continuation / heredoc shapes
 bash tests/meta-test.sh                     # suite fails in BOTH directions
 bash tests/check-fastpath-vocabulary.sh     # fast path covers the checker's vocabulary
 bash tests/check-npm-view-shape.sh          # age lookup survives both `npm view --json` shapes
+bash tests/check-internal-error.sh          # a crash mid-run keeps the verdict it reached
 bash tests/main-branch-guard-cases.sh       # 52 cases for the second guard
 bash tests/check-managed-parity.sh          # repo / live / root-owned agree; runs both guards
 ```

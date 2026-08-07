@@ -14,9 +14,14 @@
 # Contract with the checker:
 #   stdout "BLOCK\t<reason>"  -> block (exit 2, reason shown to the agent)
 #   stdout "NOTE\t<info>"     -> log only
-#   no output / exit 1        -> allow (fail-open on ambiguity, so this hook never
+#   no output                 -> allow (fail-open on ambiguity, so this hook never
 #                                wedges unrelated Bash calls; the static deny-list
 #                                in settings.json is the backstop)
+#   non-zero exit             -> the checker did not finish. Still fails open, but it
+#                                flushes any verdict it DID reach first, and the
+#                                non-zero exit is logged rather than discarded, so a
+#                                crashed guard no longer looks exactly like a clean
+#                                allow. [SD-17]
 #
 # Break-glass is HUMAN-ONLY. SAFE_INSTALL_MIN_AGE_DAYS / SAFE_INSTALL_ALLOW_TYPOSQUAT
 # are read from THIS hook's process environment (the environment `claude` was
@@ -117,6 +122,20 @@ log_line() {
 }
 
 verdict="$("$NODE_BIN" "$CHECKER" "$MIN_AGE_DAYS" "$cmd" 2>/dev/null)"
+checker_rc=$?
+
+# A non-zero exit means the checker did not finish -- bad arguments, or an internal error.
+# That still fails OPEN, deliberately: a checker bug must not wedge every Bash call, and
+# the static deny-list in settings.json is the backstop. But it must not fail open
+# INVISIBLY, which is what happened while this exit code was discarded alongside stderr.
+# An allowed command and a crashed guard looked identical -- both produced an empty
+# verdict and a silent exit 0 -- so the one failure you most need to know about was the
+# one that left no trace. The checker now flushes any verdict it did reach before
+# exiting, and this records that the run was cut short. [SD-17]
+if [ "$checker_rc" -ne 0 ]; then
+  log_line "CHECKER DID NOT COMPLETE (exit $checker_rc): analysis was cut short, so this command was allowed UNVERIFIED. Any verdict below was still reached and still applies."
+fi
+
 [ -z "$verdict" ] && exit 0
 
 blocks=""
