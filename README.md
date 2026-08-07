@@ -26,7 +26,7 @@ different name after being told no.
 | `hooks/safe-install-typosquat-allow.json` | Your escape hatch for legitimate names that look like squats. |
 | `hooks/sfw-aliases.zsh` | Routes *your own terminal's* installs through Socket Firewall too. |
 | `hooks/main-branch-guard.sh` | Second guard: keeps an agent from pushing to `main` or merging its own PR. See below. |
-| `tests/` | 351-case install suite, multi-line suite, meta-test, fast-path / `npm view` shape / internal-error checks, managed-parity check, 52-case main-branch-guard suite, ad-hoc prober. |
+| `tests/` | 386-case install suite, 13-case multi-line suite, meta-test, fast-path / `npm view` shape / internal-error checks, managed-parity check, 52-case main-branch-guard suite, ad-hoc prober. |
 | `docs/SLOPSQUAT-DEFENSE.md` | The guide. Written for a human to read start to finish, with an agent quick-reference. |
 | `docs/COMPUTER-LEVEL-INSTALL.md` | Promoting the guard to root-owned, un-overridable policy. |
 | `docs/VERIFICATION-PROMPT.md` | A prompt for a fresh agent session to audit the whole thing adversarially. |
@@ -113,8 +113,8 @@ had one cause: position was never considered.
 ## Testing
 
 ```
-bash tests/runner.sh                        # 351 cases; 11 of them hit the network
-bash tests/runner.sh --fast                 # the other 340, offline
+bash tests/runner.sh                        # 386 cases; 11 of them hit the network
+bash tests/runner.sh --fast                 # the other 375, offline
 bash tests/runner-multiline.sh              # line-continuation / heredoc shapes
 bash tests/meta-test.sh                     # suite fails in BOTH directions
 bash tests/check-fastpath-vocabulary.sh     # fast path covers the checker's vocabulary
@@ -134,9 +134,9 @@ the parser entirely, so a term the checker blocks on but the filter misses is si
 dead while every suite stays green. The pattern is generated from the checker rather than
 maintained by hand, and that test fails if they drift.
 
-Cases are tagged `[RT]`, `[RT2]`, `[RT3]`, `[RT4]`, `[RT5]` by the adversarial round that
-found them. Each one encodes a real bypass or false positive. Don't delete one without
-understanding what it was protecting.
+Cases are tagged `[RT]`, `[RT2]`, `[RT3]`, `[RT4]`, `[RT5]`, `[RT6]` by the adversarial
+round that found them. Each one encodes a real bypass or false positive. Don't delete one
+without understanding what it was protecting.
 
 ## Honest limits
 
@@ -196,6 +196,18 @@ was examined and stands, and re-opening it needs a new threat, not another revie
   SD-15**. Installs genuinely inside a container or a Dockerfile: **accepted** — `sfw`
   cannot reach them, and the blast radius stays in the container unless bind mounts widen
   it.
+- **Two enumerated lists added in round 6 buy a round, not closure.** The `screen`/`tmux`
+  value-taking-flag tables are hand-listed, so a value flag not in them can still shift
+  the walk onto the wrong token; and the local-generator allowlist that unblocks
+  `eval "$(rbenv init -)"` covers named tools, so the next `foo init -` idiom is refused
+  until someone adds it. **Accepted, with the failure modes deliberately opposite.** A
+  missing *flag* now blocks as unresolvable rather than passing silently, so the gap is
+  loud and safe; a missing *generator* is a false positive, which is the direction that
+  gets a guard switched off — so that list is the one to extend on sight. Neither is a
+  blanket rule, because the blanket versions are what this repo has already measured and
+  rejected: treating every string argument as code cost 34 false positives across 210
+  commands, and allowing any local producer into an interpreter would re-open
+  `bash <(cat payload)`, a pinned block.
 
 ## The main-branch guard
 
@@ -227,10 +239,19 @@ to seal every route.
 
 ## Maintenance, not audit
 
-Five adversarial rounds are complete and **no further round is scheduled.** The findings
-converged: round 1 invalidated the architecture, round 5 found a stray token and a flag
-form. Each round's findings are pinned shut by regression cases, which is what makes
-stopping safe.
+Six adversarial rounds are complete and **no further round is scheduled.** The findings
+converged: round 1 invalidated the architecture, round 6 found a quoting form, a flag
+walk and three one-token variable tricks. Each round's findings are pinned shut by
+regression cases, which is what makes stopping safe.
+
+Round 6 is worth reading as a correction to "converged", though. Its headline finding was
+the **fourth** instance of one shape — the parser being correct and never invoked — after
+`gh` in round 3, `csh`/`at`/`make` in round 4 and ANSI-C in round 5. Four rounds in a row
+found the same class in a different disguise, and round 6's disguise was the plainest yet:
+`np''m install`, which is not an attack technique but a quoting habit. The pattern to
+watch is not "are there more bypasses" but "the dispatch layer keeps being narrower than
+the parser". `tests/check-fastpath-vocabulary.sh` now asserts three properties of that
+layer end-to-end rather than one.
 
 Re-run `docs/VERIFICATION-PROMPT.md` **only** when `safe-install-check.js` changes
 materially — a new package manager, a new command-runner class, a parser change — and
@@ -254,6 +275,11 @@ vocabulary gaps and a live outage in `sfw-aliases.zsh` that had broken every pac
 manager for every agent while 299 tests stayed green. Round 5 found a complete bypass of
 every layer via a stray `--`, a `screen -dm` form the parser had no handler for, an
 ANSI-C encoding the pre-filter could not see through, and a hook timeout that failed open
-on wide installs.
+on wide installs. Round 6 found ordinary intra-token quoting (`np''m install`) defeating
+the pre-filter, a `screen`/`tmux` flag walk that gave up silently mid-options, three
+one-token defeats of the shell-carrier scan (a flag after `declare`, a newline instead of
+`;`, and an unquoted value splitting the manager from its subcommand) — and, in the other
+direction, a false-positive class that refused `eval "$(rbenv init -)"` and
+`source <(kubectl completion bash)`.
 
 **The rounds are finished.** See "Maintenance, not audit" above.

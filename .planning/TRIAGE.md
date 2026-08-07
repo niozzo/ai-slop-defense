@@ -293,7 +293,103 @@ Two incidental findings from landing the above, both in `check-managed-parity.sh
 
 ---
 
-## Not carried here
+## Round 6 — 2026-08-06
+
+Four findings, all reproduced against the guard before any fix by driving
+`hooks/safe-install-guard.sh` with the real PreToolUse envelope and reading the exit
+code. Suites went **352 passed / 23 failed** to **375 passed / 0 failed** (offline), and
+**11 / 2 failed** to **13 / 0** (multi-line). Every finding has a disposition below.
+
+### A1 — intra-token quoting starved the fast path. **FIXED.**
+
+`np''m install left-pad`, `np""m install left-pad` and `n\pm install left-pad` were all
+allowed; the checker's lexer decodes and blocks every one, so only the dispatch failed.
+The **fourth** instance of "parser correct, never invoked" — `gh` (round 3),
+csh/tcsh/ash/at/batch/make (round 4), ANSI-C (round 5), and now the plainest disguise
+yet: not an encoding, just quoting a developer types by habit.
+
+Fixed in the guard, not the pattern: the generated vocabulary alternation is now matched
+against the command **and** a copy with every quote and backslash removed, and the parser
+runs if either hits. Both forms are needed — stripping can destroy a word boundary the
+short-token alternation relies on (`x'npm'y` matches with quotes present, `xnpmy` does
+not). Whole-token quoting (`"npm" install`) was never affected; the plaintext token
+survives it.
+
+**Cost, measured rather than asserted.** The strip is done with bash parameter expansion
+behind a `case` guard, not `tr`: the obvious `$(… | tr -d …)` form measured **15.2ms per
+Bash tool call** — a fifth of the node start the fast path exists to avoid, paid on every
+command whether quoted or not. The builtin form measures **0.033ms**. Over-triggering was
+then measured on 47 realistic non-install commands: **0 newly invoke the parser** (10
+already did, 37 still fast-exit). So the correctness fix cost effectively nothing, and
+the "over-triggering is acceptable" allowance was not spent.
+
+### A2 — the `screen`/`tmux` flag walk gave up silently. **FIXED.**
+
+A long-but-ordinary flag list overran a hard-coded 12-hop cap; the walk abandoned with
+the cursor still on a flag, recursed into a fragment with no manager in head position,
+and returned nothing — blocking nothing, logging nothing. Round 5 removed exactly this
+shape from the depth-8 recursion boundary a few dozen lines below.
+
+Same reasoning applied: the cap is now sized to the input (`argsC.length + 4`, a backstop
+against a future edit that stops advancing the cursor rather than a real bound), and
+stopping mid-options **blocks as unresolvable** instead of shrugging. Two real gaps in
+the flag tables were found by the new cases and closed — `tmux -L` and `-S` take socket
+arguments and were absent, so the walk stepped onto a socket path and took it for the
+subcommand. A `/` in tmux's subcommand position is now itself treated as unresolved,
+since a tmux subcommand is a bare word and a path there means an unconsumed flag value.
+Note the command position may legitimately be a path (`screen -dm /usr/local/bin/npm
+install x`), so that test is scoped to the subcommand only.
+
+### A3 — three one-token defeats of the shell-carrier scan. **FIXED.**
+
+- **A flag between the declaration keyword and the name.** `declare -x c='…'; $c` —
+  the keyword was matched bare, so one flag hid the whole assignment.
+- **A newline instead of `;`.** The anchor class was `[;&|]`, and a multi-line string is
+  the *normal* shape of a Bash tool call, which made this the cheapest defeat of the
+  entire carrier scan. Newline is now a separator everywhere in that function.
+- **An unquoted value.** `c=npm; $c install evil` needs no quoting at all, and the value
+  alone (`npm`) is not an install — it only becomes one back in command position. So
+  references are now **expanded where they stand** and the result re-analysed, which is
+  what the shell does. The command-position rule still governs afterwards, so
+  `MSG='npm install docs'; echo $MSG` expands to `echo npm install docs` and stays
+  allowed. A second pass expands all assignments together, because
+  `c=npm; s=install; $c $s evil` defeats any single substitution.
+
+### C1 — process substitution into a sourcer was a false-positive factory. **FIXED, with one item declined.**
+
+`eval "$(dircolors -b)"`, `eval "$(rbenv init -)"`, `eval "$(direnv hook bash)"`,
+`source <(kubectl completion bash)` and friends all hard-blocked. These are the usage
+printed in those tools' own READMEs. By this repo's own doctrine that is the worst kind
+of finding: the guard refuses routine work, gets switched off, and then none of the
+must-block cases matter.
+
+An enumerated `LOCAL_GENERATORS` allowance now covers programs whose job is to print
+shell configuration, keyed on head **and subcommand** so a broader use of the same binary
+is not swept in (`kubectl completion bash` yes, `kubectl exec …` no). Fetchers never
+reach the test — they are checked first and keep the stronger remote-code verdict. Both
+directions are pinned: nine newly-allowed idioms, and five must-block controls including
+`eval "$(curl …)"` and `source <(curl …)`.
+
+**Declined:** the brief listed `bash <(sed -n 1p ./setup.sh)` among the idioms to allow.
+Refused — `sed`/`cat`/`base64`/`nc` relay arbitrary file or socket bytes, which is exactly
+`bash <(cat payload)`, a pinned `[RT4]` block. Allowing it would have weakened an existing
+must-block case, which the round's own rules forbid. `bash <(sed …)` is now pinned as a
+**block** so the decision is recorded rather than left implicit.
+
+### Not fixed this round
+
+The availability/budget cluster was explicitly out of scope and remains open: the
+POOL_SIZE verdict inversion, the unclamped `SAFE_INSTALL_BUDGET_MS`, and the wall-time
+headroom question. Also noted and **not** fixed, since it is a latent rather than live
+gap: `emitVocabulary()` is a hand-written literal spliced with the real
+`FETCHERS`/`INTERPRETERS`/`PREFIX_*` sets, while head dispatch is a separate ladder of
+`head === '…'` comparisons — so the "generated" vocabulary mirrors a list someone must
+remember to update, not the dispatch itself. A future `head === 'gradle'` would be
+silently unguarded with every test green. Booked below.
+
+| ID | Item | Source | Severity | Trigger | Rationale |
+|----|------|--------|----------|---------|-----------|
+| SD-21 | **Derive the emitted vocabulary from the dispatch, not from a parallel list.** `emitVocabulary()` splices the real `FETCHERS`/`INTERPRETERS`/`PREFIX_*` sets with a hand-written literal array covering every `head === '…'` branch. The fast-path pattern is therefore generated from a list that mirrors the dispatch rather than from the dispatch itself, so a new manager branch is unguarded with every suite green — the exact shape `check-fastpath-vocabulary.sh` exists to prevent, one level up from where it looks. Fix direction: hoist the head-dispatch names into a single exported table that both the ladder and `emitVocabulary()` read, so adding a manager cannot miss the filter. Downstream re-derives its pattern from `--emit-vocabulary`, so the emitted SET must not change when this lands — only its provenance. | round 6, noted while fixing A1 | should | Next time a package manager or command-runner head is added to `safe-install-check.js` | Round 6's headline finding was the fourth "parser correct, never invoked" in four rounds. Every one of them was the dispatch layer being narrower than the parser. This is the last structural place that shape can still originate, and it is the only one the existing test cannot see. | 
 
 **Bringing `main-branch-guard.sh` under version control** is not a backlog item — it is the work
 on branch `feat/main-branch-guard-vc` (PR #2, commit `e9ab3ff`), which widened this repo's framing
