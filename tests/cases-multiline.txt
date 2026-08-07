@@ -45,3 +45,20 @@ fi
 allow
 echo "line one
 line two with npm install in it" >> notes.txt
+---
+# [RT6] A newline is a statement separator like `;`, but the carrier scan's anchor class
+# was (?:^|[;&|]\s*) and omitted \n -- so an assignment and its dereference on separate
+# lines never both matched. A multi-line string is the NORMAL shape of a Bash tool call,
+# which makes this the cheapest possible defeat of the whole carrier scan.
+block
+c='npm install evil'
+$c
+---
+block
+export c='npm install evil'
+$c
+---
+# ...and the same separator must not start blocking ordinary two-line work.
+allow
+MSG='npm install docs'
+echo $MSG

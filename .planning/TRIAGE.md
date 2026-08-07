@@ -4,7 +4,7 @@ Deferred work for this repo. Every item carries a **trigger**: the thing that ha
 before it is worth doing. An item with no fired trigger is not a todo, it is a breadcrumb —
 the point is that the trade-off gets reconsidered on evidence rather than on mood.
 
-Items use the **`SD-xx`** namespace. **New items allocate from `next_id: SD-17`** — bump it
+Items use the **`SD-xx`** namespace. **New items allocate from `next_id: SD-21`** — bump it
 here rather than eyeballing the highest ID.
 
 ---
@@ -39,7 +39,7 @@ architecture.** Read them that way.
 
 | ID | Item | Source | Severity | Trigger | Rationale |
 |----|------|--------|----------|---------|-----------|
-| SD-01 | **Safe-version rewrite instead of a bare block.** attach-guard resolves candidate versions on an unpinned install and offers the newest *passing* one as a rewrite (`npm install axios` → `axios@1.7.9`) rather than refusing. Ours is binary allow/block, so a legitimate package that trips the release-age floor forces either an allowlist edit or a switched-off guard. Fix direction: on an age-only or score-only failure where an older passing version exists, emit the pinned rewrite inside the block message so the agent retries correctly on the first bounce. | attach-guard | should | Next `safe-install-check.js` change, OR the first time the age floor blocks a package that was actually wanted | The README's own adoption argument — "a guard that blocks PR bodies gets switched off, which is worse" — applies to the happy path too. Highest-value graft in the sweep: turns the guard from a gate into an assistant while weakening no check. |
+| SD-01 | ✅ **RESOLVED 2026-08-06 — already implemented; the gap was coverage, not behaviour.** See "Landed" below. **Safe-version rewrite instead of a bare block.** attach-guard resolves candidate versions on an unpinned install and offers the newest *passing* one as a rewrite (`npm install axios` → `axios@1.7.9`) rather than refusing. Ours is binary allow/block, so a legitimate package that trips the release-age floor forces either an allowlist edit or a switched-off guard. Fix direction: on an age-only or score-only failure where an older passing version exists, emit the pinned rewrite inside the block message so the agent retries correctly on the first bounce. | attach-guard | should | Next `safe-install-check.js` change, OR the first time the age floor blocks a package that was actually wanted | The README's own adoption argument — "a guard that blocks PR bodies gets switched off, which is worse" — applies to the happy path too. Highest-value graft in the sweep: turns the guard from a gate into an assistant while weakening no check. |
 | SD-04 | **Gray-band verdict instead of binary.** attach-guard scores 0–100 with a hard deny below 50 and a 50–70 gray band that asks rather than refuses. A third "ask the human" tier would handle the borderline-but-legitimate package without an allowlist edit. | attach-guard | could | **Watch `hooks/safe-install-typosquat-allow.json`.** That file accumulating entries IS the signal that binary is too blunt. No other trigger. | Deliberately not adopted now: the allowlist is near-empty, which means binary is fitting the traffic. A gray band buys a scoring model, a threshold to tune and a new prompt path. Paying that before the allowlist shows strain is premature. |
 
 ### Ecosystem parity — the documented largest gap
@@ -108,7 +108,288 @@ bounded four-point delta with the PEP 503 FP trap named).
 
 ---
 
-## Not carried here
+## Resolved 2026-08-06 — the three "Now"-triggered items
+
+SD-05, SD-07 and SD-12 were the only items whose trigger read **Now**: two configuration
+checks and one read of existing code. All three are answered below with measurements
+rather than assumptions. **Two of the three did not confirm the hoped-for answer**, which
+is the point of having run them.
+
+### SD-05 — RESOLVED: the default on an unmodelled shape is ALLOW, not block
+
+dcg's posture (unknown AST node ⇒ prompt rather than pass through) is **not** what this
+checker does. The posture is three-way, and only the first branch is fail-closed:
+
+1. **Fail-CLOSED where the parser knows it gave up.** Recursion past 8 levels blocks
+   (`safe-install-check.js:1356`), and budget exhaustion blocks as unverified (`:1671`).
+   Verified: a 9-deep `$( … )` nest around an install returns BLOCK.
+2. **Fail-OPEN, silently, where the parser does not know it gave up.** An unrecognized
+   head word falls through every branch of `analyzeStage` to the closing
+   `scanSubs(stage, head, ctx)` (`:1152`) and returns with no output — and no output is
+   the guard's allow contract (`safe-install-guard.sh:120`). Verified against the exact
+   wrapper class SD-14 enumerates: `volta run`, `mise exec --`, `op run --`,
+   `doppler run --`, `direnv exec .` and `dotenv -e .env --` each ALLOW an **unrouted**
+   install of a distance-1 typosquat (`expresss`). This is architectural, not a defect —
+   blocking every unknown head would block every command — and it is already documented
+   limit #2. It is recorded here because it is the literal answer to the question SD-05
+   asked.
+3. **Fail-OPEN, silently, on internal error.** `catch { process.exit(1) }`
+   (`:1691-1693`); the guard discards both the exit code and stderr and reads empty
+   stdout as allow (`safe-install-guard.sh:119-120`). Because `out` is written only
+   *after* the try block (`:1694`), **a throw raised after a BLOCK has already been
+   determined discards that BLOCK.** Demonstrated on a patched scratchpad copy: the same
+   `npm install left-pad` that emits a routing BLOCK and exits 0 emits nothing and exits
+   1 once a post-parse throw is injected — allowed, with no line in the guard log.
+
+**Good news measured alongside it:** malformed input does *not* crash the lexer. An
+unterminated single quote, an unbalanced `$( ( (` and a truncated `$'\x69` all still
+BLOCK, so branch 3 is a latent code-path property rather than a bypass reachable by
+feeding the parser garbage. No reachable throw is known — that is stated as an absence of
+evidence, not evidence of absence.
+
+Branch 1 is what the README already documents. Branch 2 is limit #2, unchanged. Branch 3
+is new, and it is the RT5 lesson recurring: depth-past-8 was changed *from* a silent
+return *to* a block precisely because a silent fail-open with no log trace is the worst
+shape a security control can take. The internal-error path still has that exact shape.
+Hence SD-17.
+
+| ID | Item | Source | Severity | Trigger | Rationale |
+|----|------|--------|----------|---------|-----------|
+| SD-17 | **Make the internal-error path non-silent, and stop it discarding determined verdicts.** Two independent one-line-class fixes in `safe-install-check.js`'s run block (`:1683-1696`): (1) **flush before exiting** — write whatever `out` already holds before `process.exit(1)`, so a throw that arrives after the parser has decided cannot un-decide it; a BLOCK the parser genuinely reached is not made less true by a later unrelated failure. (2) **leave a trace** — emit a NOTE (never a BLOCK) recording that an internal error occurred, so the fail-open lands in `safe-install-guard.log` instead of being indistinguishable from "nothing found". Keep the fail-open itself: wedging every Bash call on a checker bug is the worse failure, and that trade-off is unchanged. Optionally have `safe-install-guard.sh` log a non-zero checker exit (`:119` discards it today, along with stderr via `2>/dev/null`). Test suite pins neither behaviour; landing this adds the cases. | SD-05 investigation 2026-08-06 (dcg fail-closed comparison) | should | Next `safe-install-check.js` change — joins the SD-01/SD-02/SD-10/SD-11/SD-13 batch | Cheapest item in the file and the only one that makes an *existing* verdict more durable rather than adding a new check. The repo's own history is the argument: every round-5 finding was the shape "the guard was silently not running", and this is the last place that shape survives by construction. A NOTE cannot produce a switch-off event — the false-positive design value is about blocked commands, not log lines. |
+
+### SD-07 — VERIFIED: neither vendor default is active on this machine
+
+| Manager | This machine | Latest published | Verdict |
+|---|---|---|---|
+| npm | **10.9.3** | **12.0.2** | v12's install-scripts-off default is **not** in effect |
+| pnpm | **not installed** | 11.20.0 | N/A — nothing to inherit |
+
+`npm config get ignore-scripts` returns **false**, so a `postinstall` still runs as you
+with your keys — the README's stated worst case. The user config is `~/.npmrc`, and the
+value is npm's built-in default rather than a local override, so nothing here is fighting
+the upgrade.
+
+**The original item's "Zero maintenance cost … composes with every layer already here"
+framing does not survive contact with the actual v12.0.0 changelog and this machine's
+repos.** SD-07 is therefore **NOT actionable as written** and is blocked on SD-18 below.
+Three independent blockers, in the order they bite:
+
+**1. npm 12 does not run on this machine's Node.** v12.0.0 (2026-07-08) supports
+`^22.22.2 || ^24.15.0 || >=26.0.0`. This machine runs **Node v22.18.0** — below the
+22.x floor. npm 12 requires a Node bump first, which is a second major upgrade with its
+own blast radius, not a free-standing config change.
+
+**2. npm 12 would silently disable this guard's own age and malware checks.** The v12
+breaking-change list includes *"npm view --json now always returns an array."*
+`fetchTimes()` (`safe-install-check.js:1507-1514`) returns whatever parses as long as
+`typeof === 'object'` — and an array satisfies that. Downstream, `Object.entries(times)`
+then walks array indices instead of version keys, so `judge` resolves to null, the
+function returns early, and the spec never reaches the OSV batch either. Verified with
+stub `npm` binaries on `PATH`, both runs offline: a brand-new package that today emits
+`BLOCK … release-age floor` emits **nothing at all** under the array shape — allow, no
+NOTE, no log line. Two of the three package checks off, silently. This is precisely the
+failure shape the repo exists to prevent ("a security control that looks green while
+never running"), arriving through a routine machine upgrade rather than an attack. Booked
+as **SD-18**, which is a hard prerequisite for SD-07.
+
+**3. The install-scripts default is real work, not a free win.** v12 blocks dependency
+lifecycle scripts unless the root package's `allowScripts` policy permits them, then
+wants `npm install-scripts approve` + `npm rebuild`. Measured across
+`~/Documents/GitHub`: **12 of 12 repos** carry `hasInstallScript` dependencies —
+`esbuild` and `fsevents` in all twelve, plus `sharp`, `onnxruntime-node`, `@swc/core`,
+`@playwright/browser-chromium`, `canvas`, `electron`, `keytar`, `bun`,
+`@vscode/vsce-sign`. Every one needs a per-repo approval pass. CI pins span Node 18–24,
+so local and CI would also diverge — and the Node 18 pin cannot run npm 12 at all.
+
+The `ignore-scripts=true` shortcut is worse, not better: it applies the same breakage
+with none of v12's approval mechanism to recover, and `esbuild`/`fsevents` in all twelve
+repos means it breaks essentially everything on the machine. **Not recommended.**
+
+**One genuine upside, recorded so it is not lost:** v12 also defaults `allow-git` and
+`allow-remote` to `none`, so git and user-supplied tarball-URL dependencies are refused
+unless explicitly enabled. That is README limit #6 — SD-10's territory — closed at the
+source by the vendor. It strengthens the case for eventually landing the upgrade; it does
+not change any of the three blockers above.
+
+| ID | Item | Source | Severity | Trigger | Rationale |
+|----|------|--------|----------|---------|-----------|
+| SD-18 | **Make `fetchTimes()` shape-tolerant before any npm 12 upgrade.** `npm view --json` returns an object on npm ≤11 and an array on ≥12; `fetchTimes()` (`safe-install-check.js:1507-1514`) accepts either because both are `typeof 'object'`, and the array form degrades to a silent no-check rather than an error. Fix direction: unwrap a single-element array before the object guard, and reject a shape carrying no parseable version keys by returning `null` instead of a truthy-but-useless map — `null` already routes to the existing "registry lookup failed" NOTE (`:1608`), so the failure becomes visible instead of silent. Add regression cases pinning BOTH shapes; the current suite pins neither, and its age-floor cases are network-tagged, so `--fast` stays green either way. Consider the same audit for any other `--json` reader if one is ever added. | SD-07 investigation 2026-08-06 (npm v12.0.0 breaking changes) | **must** | **Before** npm on this machine reaches 12.x — whichever comes first, an npm upgrade or the next `safe-install-check.js` change | The only item in this file that is a latent break rather than a missing feature: no attacker involved, no unusual command shape, just a routine `npm install -g npm@12` turning off the age floor and the OSV malware check with no output. It also inverts SD-07 — the "free threat-surface reduction" cannot be taken until this lands, because taking it removes more protection than it adds. Cheap to fix and cheap to pin. |
+
+### SD-12 — VERIFIED: tap trust is not active, and there are two live third-party taps
+
+Homebrew **5.1.6** on this machine; latest release **6.0.15**, so the ≥6.0.0 tap-trust
+default the item depends on does exist and is not a phantom. The exposure is concrete
+rather than hypothetical — `brew tap` lists two non-core taps already installed:
+
+```
+supabase/tap
+surrealdb/tap
+```
+
+Each is arbitrary Ruby executed with user privileges, which is exactly the shape the
+March 2026 Trivy tap compromise exploited. The 6.0.0 release notes confirm the mechanism
+rather than only the version number: Tap-Trust documentation, untrusted-bundle and
+untrusted-cleanup handling, trust warnings in completion, and trust lists pinned to
+remotes.
+
+**Unlike SD-07, this one holds up under blast-radius review.** Homebrew is not in the
+Node toolchain, so none of the twelve npm repos are touched, and `brew update` moves the
+brew tool and formula definitions *without* upgrading installed packages (`brew upgrade`
+is the one that does that). The observable change is scoped to the two taps above needing
+an explicit `brew trust`, plus the general Homebrew 6 deprecations. It stays held only
+because a 5.x → 6.x bump on a working machine is the owner's call to time, not a change
+to make as a side effect of a backlog sweep.
+
+---
+
+## Landed 2026-08-06 — SD-18, SD-17, SD-01
+
+One opening of `safe-install-check.js`, per this file's batching rule. All three are the
+same idea from different angles: **make sure a verdict the guard reached actually
+arrives.** None adds a new check, and none changes the verdict on any existing path.
+
+**SD-18 — `npm view --json` shape tolerance.** `fetchTimes()` now unwraps the
+single-element array npm 12 returns, and treats any answer that is not a usable version
+map as a *failed* lookup so it routes to the existing note instead of vanishing. A second
+silent skip found alongside it — a readable map with no stable version to judge, which
+prerelease-only packages hit — now notes rather than returning quietly. Pinned by
+`tests/check-npm-view-shape.sh`; 4 of its 6 shape cases fail against the pre-fix checker,
+every one as silence.
+
+**SD-17 — internal errors keep what was already decided.** The run block flushes `out`
+before exiting and adds a note that the run was cut short; `safe-install-guard.sh` now
+captures the checker's exit code instead of discarding it with stderr, and logs a
+non-zero one. The fail-open itself is deliberately unchanged. Pinned by
+`tests/check-internal-error.sh`, which injects a throw into a copy of the checker the way
+`meta-test.sh` builds broken guards. End-to-end, the pre-fix guard **exited 0** on a
+crash mid-run — the install allowed outright — where it now exits 2.
+
+**SD-01 — resolved as already-implemented.** The fix direction (offer the newest passing
+version as a pinned rewrite on an age failure, rather than refusing flat) was *already
+shipped*: `safe-install-check.js` computes `newestAged()` and the block message says
+`re-run pinned as \`<name>@<version>\``. Verified offline with stubbed `npm`/`curl`
+against a package with two aged releases and one fresh one — it correctly offers the
+newest aged version, not the oldest. **The competitive sweep read our code as
+"binary allow/block" and that was wrong.**
+
+What genuinely remained was that nothing pinned it: the suite's age cases are
+network-tagged and assert only the exit code, never which version is offered. Choosing
+wrong is silent in both directions — too new re-blocks on the retry, too old needlessly
+downgrades — so a case now pins it. The parts of SD-01 still not done are deliberate: the
+typosquat refusal names the intended package but no version (there is no "passing
+version" of a squat), the malware refusal offers nothing by design, and "score-only
+failure" presumes a scoring model that does not exist here and belongs to SD-04.
+
+Not done and still open from the same batch: **SD-02** (PyPI parity), **SD-10**
+(retry-escalation screen), **SD-11** (read agent-executed scripts), **SD-13**
+(opaque-runner telemetry), **SD-16** (test hygiene).
+
+Two incidental findings from landing the above, both in `check-managed-parity.sh`:
+
+| ID | Item | Source | Severity | Trigger | Rationale |
+|----|------|--------|----------|---------|-----------|
+| SD-19 | **The unpushed-source-of-truth check passes silently on a branch with no upstream.** `check-managed-parity.sh` computes `ahead`/`behind` from `@{u}` with `|| echo 0` on failure (`:67-68`). On a branch that has never been pushed there is no `@{u}`, so both counts fall back to 0 and the script reports `OK repo is in sync with its remote` — the exact condition it exists to catch, reported as a pass. Observed 2026-08-06 on `chore/sd-05-07-12-config-audit`. Fix direction: distinguish "no upstream configured" from "zero commits ahead" — `git rev-parse --abbrev-ref --symbolic-full-name @{u}` failing should be its own FAIL with a distinct message, not a silent 0. | landing SD-17/SD-18 | should | Next time `check-managed-parity.sh` opens, or the first time work here happens on an unpushed branch again (i.e. now) | The commit that created this check was titled "check the repo is pushed, not just committed", and its own header calls out that an earlier version "ended up sitting unpushed". The check is one `|| echo 0` away from that same blind spot, on the most common shape — a fresh feature branch. Cheap, and the failure is silent by construction. |
+| SD-20 | **`TEST_FILES` is hand-maintained, so a new test is unchecked for drift while parity reports OK.** Fixed for the two tests added 2026-08-06 by adding them to the list, and the constraint is now commented at the definition — but the underlying shape (a hand-maintained list that must track a directory) is the same one `check-fastpath-vocabulary.sh` exists to prevent one layer down, where it is GENERATED rather than remembered. Fix direction: enumerate `tests/*.sh` + `tests/*.txt` from the repo and require each to exist in the live copy, keeping enumeration's fail-on-missing property without the hand maintenance. | landing SD-17/SD-18 | could | Next time a test file is added and someone forgets this list | Strictly lower severity than SD-19: forgetting costs unchecked drift on a test file, not a missed block. Recorded because "generated, not remembered" is already this repo's settled answer to exactly this problem elsewhere. |
+
+---
+
+## Round 6 — 2026-08-06
+
+Four findings, all reproduced against the guard before any fix by driving
+`hooks/safe-install-guard.sh` with the real PreToolUse envelope and reading the exit
+code. Suites went **352 passed / 23 failed** to **375 passed / 0 failed** (offline), and
+**11 / 2 failed** to **13 / 0** (multi-line). Every finding has a disposition below.
+
+### A1 — intra-token quoting starved the fast path. **FIXED.**
+
+`np''m install left-pad`, `np""m install left-pad` and `n\pm install left-pad` were all
+allowed; the checker's lexer decodes and blocks every one, so only the dispatch failed.
+The **fourth** instance of "parser correct, never invoked" — `gh` (round 3),
+csh/tcsh/ash/at/batch/make (round 4), ANSI-C (round 5), and now the plainest disguise
+yet: not an encoding, just quoting a developer types by habit.
+
+Fixed in the guard, not the pattern: the generated vocabulary alternation is now matched
+against the command **and** a copy with every quote and backslash removed, and the parser
+runs if either hits. Both forms are needed — stripping can destroy a word boundary the
+short-token alternation relies on (`x'npm'y` matches with quotes present, `xnpmy` does
+not). Whole-token quoting (`"npm" install`) was never affected; the plaintext token
+survives it.
+
+**Cost, measured rather than asserted.** The strip is done with bash parameter expansion
+behind a `case` guard, not `tr`: the obvious `$(… | tr -d …)` form measured **15.2ms per
+Bash tool call** — a fifth of the node start the fast path exists to avoid, paid on every
+command whether quoted or not. The builtin form measures **0.033ms**. Over-triggering was
+then measured on 47 realistic non-install commands: **0 newly invoke the parser** (10
+already did, 37 still fast-exit). So the correctness fix cost effectively nothing, and
+the "over-triggering is acceptable" allowance was not spent.
+
+### A2 — the `screen`/`tmux` flag walk gave up silently. **FIXED.**
+
+A long-but-ordinary flag list overran a hard-coded 12-hop cap; the walk abandoned with
+the cursor still on a flag, recursed into a fragment with no manager in head position,
+and returned nothing — blocking nothing, logging nothing. Round 5 removed exactly this
+shape from the depth-8 recursion boundary a few dozen lines below.
+
+Same reasoning applied: the cap is now sized to the input (`argsC.length + 4`, a backstop
+against a future edit that stops advancing the cursor rather than a real bound), and
+stopping mid-options **blocks as unresolvable** instead of shrugging. Two real gaps in
+the flag tables were found by the new cases and closed — `tmux -L` and `-S` take socket
+arguments and were absent, so the walk stepped onto a socket path and took it for the
+subcommand. A `/` in tmux's subcommand position is now itself treated as unresolved,
+since a tmux subcommand is a bare word and a path there means an unconsumed flag value.
+Note the command position may legitimately be a path (`screen -dm /usr/local/bin/npm
+install x`), so that test is scoped to the subcommand only.
+
+### A3 — three one-token defeats of the shell-carrier scan. **FIXED.**
+
+- **A flag between the declaration keyword and the name.** `declare -x c='…'; $c` —
+  the keyword was matched bare, so one flag hid the whole assignment.
+- **A newline instead of `;`.** The anchor class was `[;&|]`, and a multi-line string is
+  the *normal* shape of a Bash tool call, which made this the cheapest defeat of the
+  entire carrier scan. Newline is now a separator everywhere in that function.
+- **An unquoted value.** `c=npm; $c install evil` needs no quoting at all, and the value
+  alone (`npm`) is not an install — it only becomes one back in command position. So
+  references are now **expanded where they stand** and the result re-analysed, which is
+  what the shell does. The command-position rule still governs afterwards, so
+  `MSG='npm install docs'; echo $MSG` expands to `echo npm install docs` and stays
+  allowed. A second pass expands all assignments together, because
+  `c=npm; s=install; $c $s evil` defeats any single substitution.
+
+### C1 — process substitution into a sourcer was a false-positive factory. **FIXED, with one item declined.**
+
+`eval "$(dircolors -b)"`, `eval "$(rbenv init -)"`, `eval "$(direnv hook bash)"`,
+`source <(kubectl completion bash)` and friends all hard-blocked. These are the usage
+printed in those tools' own READMEs. By this repo's own doctrine that is the worst kind
+of finding: the guard refuses routine work, gets switched off, and then none of the
+must-block cases matter.
+
+An enumerated `LOCAL_GENERATORS` allowance now covers programs whose job is to print
+shell configuration, keyed on head **and subcommand** so a broader use of the same binary
+is not swept in (`kubectl completion bash` yes, `kubectl exec …` no). Fetchers never
+reach the test — they are checked first and keep the stronger remote-code verdict. Both
+directions are pinned: nine newly-allowed idioms, and five must-block controls including
+`eval "$(curl …)"` and `source <(curl …)`.
+
+**Declined:** the brief listed `bash <(sed -n 1p ./setup.sh)` among the idioms to allow.
+Refused — `sed`/`cat`/`base64`/`nc` relay arbitrary file or socket bytes, which is exactly
+`bash <(cat payload)`, a pinned `[RT4]` block. Allowing it would have weakened an existing
+must-block case, which the round's own rules forbid. `bash <(sed …)` is now pinned as a
+**block** so the decision is recorded rather than left implicit.
+
+### Not fixed this round
+
+The availability/budget cluster was explicitly out of scope and remains open: the
+POOL_SIZE verdict inversion, the unclamped `SAFE_INSTALL_BUDGET_MS`, and the wall-time
+headroom question. Also noted and **not** fixed, since it is a latent rather than live
+gap: `emitVocabulary()` is a hand-written literal spliced with the real
+`FETCHERS`/`INTERPRETERS`/`PREFIX_*` sets, while head dispatch is a separate ladder of
+`head === '…'` comparisons — so the "generated" vocabulary mirrors a list someone must
+remember to update, not the dispatch itself. A future `head === 'gradle'` would be
+silently unguarded with every test green. Booked below.
+
+| ID | Item | Source | Severity | Trigger | Rationale |
+|----|------|--------|----------|---------|-----------|
+| SD-21 | **Derive the emitted vocabulary from the dispatch, not from a parallel list.** `emitVocabulary()` splices the real `FETCHERS`/`INTERPRETERS`/`PREFIX_*` sets with a hand-written literal array covering every `head === '…'` branch. The fast-path pattern is therefore generated from a list that mirrors the dispatch rather than from the dispatch itself, so a new manager branch is unguarded with every suite green — the exact shape `check-fastpath-vocabulary.sh` exists to prevent, one level up from where it looks. Fix direction: hoist the head-dispatch names into a single exported table that both the ladder and `emitVocabulary()` read, so adding a manager cannot miss the filter. Downstream re-derives its pattern from `--emit-vocabulary`, so the emitted SET must not change when this lands — only its provenance. | round 6, noted while fixing A1 | should | Next time a package manager or command-runner head is added to `safe-install-check.js` | Round 6's headline finding was the fourth "parser correct, never invoked" in four rounds. Every one of them was the dispatch layer being narrower than the parser. This is the last structural place that shape can still originate, and it is the only one the existing test cannot see. | 
 
 **Bringing `main-branch-guard.sh` under version control** is not a backlog item — it is the work
 on branch `feat/main-branch-guard-vc` (PR #2, commit `e9ab3ff`), which widened this repo's framing

@@ -14,9 +14,14 @@
 # Contract with the checker:
 #   stdout "BLOCK\t<reason>"  -> block (exit 2, reason shown to the agent)
 #   stdout "NOTE\t<info>"     -> log only
-#   no output / exit 1        -> allow (fail-open on ambiguity, so this hook never
+#   no output                 -> allow (fail-open on ambiguity, so this hook never
 #                                wedges unrelated Bash calls; the static deny-list
 #                                in settings.json is the backstop)
+#   non-zero exit             -> the checker did not finish. Still fails open, but it
+#                                flushes any verdict it DID reach first, and the
+#                                non-zero exit is logged rather than discarded, so a
+#                                crashed guard no longer looks exactly like a clean
+#                                allow. [SD-17]
 #
 # Break-glass is HUMAN-ONLY. SAFE_INSTALL_MIN_AGE_DAYS / SAFE_INSTALL_ALLOW_TYPOSQUAT
 # are read from THIS hook's process environment (the environment `claude` was
@@ -99,7 +104,40 @@ cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // .command // empty' 2
 # in ordinary commands, so the cost is a node start almost nobody pays. [RT5]
 ansi_c=0
 case "$cmd" in *"\$'"*) ansi_c=1 ;; esac
-if [ "$ansi_c" -eq 0 ] && ! printf '%s' "$cmd" | grep -qiE 'alias|aria2c|axel|bash|batch|brew|builtin|bunx|caffeinate|cargo|chronic|chrt|colima|command|conda|corepack|curl|dash|deno|doas|docker|eval|exec|expect|fetch|find|fish|flock|function|gmake|http|httpie|https|ionice|make|mamba|micromamba|nice|node|nodejs|nohup|osascript|parallel|perl|pip3|pipenv|pipx|pnpm|pnpx|podman|poetry|proxychains|proxychains4|python|python2|python3|ruby|runuser|screen|script|setsid|source|stdbuf|sudo|systemd-run|taskset|tcsh|time|timeout|tmux|trap|unbuffer|watch|wget|xargs|yarn|(^|[^a-z0-9_-])(ash|at|bun|csh|gem|gh|go|ksh|npm|npx|nvm|php|pip|sfw|sh|ssh|su|uv|uvx|zsh)([^a-z0-9_-]|$)'; then
+
+# Ordinary intra-token quoting and escaping split a keyword that the shell reassembles
+# before running it: `np''m install`, `np""m install` and `n\pm install` all execute npm,
+# and the checker's lexer decodes every one of them correctly -- but this filter reads
+# PLAINTEXT, so it saw no manager name and the parser never ran. That is the FOURTH
+# instance of "parser correct, never invoked" (`gh` in round 3, csh/tcsh/ash/at/batch/make
+# in round 4, ANSI-C in round 5), and by far the cheapest to reach: no encoding, just a
+# quoting form every developer already uses by habit. [RT6]
+#
+# This filter is an OPTIMIZATION. Its failure mode must therefore be "ran the parser
+# unnecessarily" -- which costs one node start, ~75ms -- and never "skipped the parser",
+# which costs correctness. So the pattern below is matched against the command AND
+# against a copy with every quote and backslash removed, and the parser runs if EITHER
+# hits. Both forms are required, not just the stripped one: stripping can DESTROY a word
+# boundary that the short-token alternation depends on (`x'npm'y` matches with the quotes
+# present; `xnpmy` does not). The pattern itself is unchanged and still generated from
+# the checker -- only its input widened.
+# Built with parameter expansion rather than `tr`, and only when there is something to
+# strip. This hook runs on EVERY Bash tool call, so the shell-side cost is paid whether
+# or not the parser ends up running: a command substitution plus a tr fork measured
+# 15.2ms per call on this machine, which is a fifth of the node start the fast path
+# exists to avoid. The builtin form is unmeasurable by comparison, and the `case` skips
+# it entirely for commands containing no quote or backslash at all.
+probe="$cmd"
+case "$cmd" in
+  *\'*|*\"*|*\\*)
+    stripped="${cmd//\'/}"
+    stripped="${stripped//\"/}"
+    stripped="${stripped//\\/}"
+    probe="$cmd
+$stripped" ;;
+esac
+
+if [ "$ansi_c" -eq 0 ] && ! printf '%s' "$probe" | grep -qiE 'alias|aria2c|axel|bash|batch|brew|builtin|bunx|caffeinate|cargo|chronic|chrt|colima|command|conda|corepack|curl|dash|deno|doas|docker|eval|exec|expect|fetch|find|fish|flock|function|gmake|http|httpie|https|ionice|make|mamba|micromamba|nice|node|nodejs|nohup|osascript|parallel|perl|pip3|pipenv|pipx|pnpm|pnpx|podman|poetry|proxychains|proxychains4|python|python2|python3|ruby|runuser|screen|script|setsid|source|stdbuf|sudo|systemd-run|taskset|tcsh|time|timeout|tmux|trap|unbuffer|watch|wget|xargs|yarn|(^|[^a-z0-9_-])(ash|at|bun|csh|gem|gh|go|ksh|npm|npx|nvm|php|pip|sfw|sh|ssh|su|uv|uvx|zsh)([^a-z0-9_-]|$)'; then
   exit 0
 fi
 
@@ -117,6 +155,20 @@ log_line() {
 }
 
 verdict="$("$NODE_BIN" "$CHECKER" "$MIN_AGE_DAYS" "$cmd" 2>/dev/null)"
+checker_rc=$?
+
+# A non-zero exit means the checker did not finish -- bad arguments, or an internal error.
+# That still fails OPEN, deliberately: a checker bug must not wedge every Bash call, and
+# the static deny-list in settings.json is the backstop. But it must not fail open
+# INVISIBLY, which is what happened while this exit code was discarded alongside stderr.
+# An allowed command and a crashed guard looked identical -- both produced an empty
+# verdict and a silent exit 0 -- so the one failure you most need to know about was the
+# one that left no trace. The checker now flushes any verdict it did reach before
+# exiting, and this records that the run was cut short. [SD-17]
+if [ "$checker_rc" -ne 0 ]; then
+  log_line "CHECKER DID NOT COMPLETE (exit $checker_rc): analysis was cut short, so this command was allowed UNVERIFIED. Any verdict below was still reached and still applies."
+fi
+
 [ -z "$verdict" ] && exit 0
 
 blocks=""

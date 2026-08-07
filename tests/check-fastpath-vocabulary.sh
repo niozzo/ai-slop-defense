@@ -58,9 +58,22 @@ short="${short#|}"; long="${long#|}"
 EXPECTED="${long}|(^|[^a-z0-9_-])(${short})([^a-z0-9_-]|\$)"
 
 if [ "${1:-}" = "--print" ]; then
-  printf 'ansi_c=0\n'
-  printf 'case "$cmd" in *"\\$'"'"'"*) ansi_c=1 ;; esac\n'
-  printf "if [ \"\$ansi_c\" -eq 0 ] && ! printf '%%s' \"\$cmd\" | grep -qiE '%s'; then\n  exit 0\nfi\n" "$EXPECTED"
+  cat <<'PRELUDE'
+ansi_c=0
+case "$cmd" in *"\$'"*) ansi_c=1 ;; esac
+
+probe="$cmd"
+case "$cmd" in
+  *\'*|*\"*|*\\*)
+    stripped="${cmd//\'/}"
+    stripped="${stripped//\"/}"
+    stripped="${stripped//\\/}"
+    probe="$cmd
+$stripped" ;;
+esac
+
+PRELUDE
+  printf "if [ \"\$ansi_c\" -eq 0 ] && ! printf '%%s' \"\$probe\" | grep -qiE '%s'; then\n  exit 0\nfi\n" "$EXPECTED"
   exit 0
 fi
 
@@ -106,11 +119,29 @@ for probe in "\$'\x6e\x70\x6d' install left-pad" "\$'\x70\x69\x70' install reque
   fi
 done
 
+# 4. Intra-token quoting/escaping, end-to-end. The shell reassembles `np''m` into `npm`
+# before running it, and the checker's lexer decodes the same — but a PLAINTEXT filter
+# sees a manager name in neither. This is the fourth member of the "parser correct, never
+# invoked" class and the cheapest to reach: no encoding, just quoting a developer would
+# type by habit. Asserted through the real guard rather than by inspecting how the guard
+# spells the check, so it survives a reimplementation. [RT6]
+quo=0; quo_n=0
+for probe in "np''m install left-pad" 'np""m install left-pad' 'n\pm install left-pad' "p''ip install requests"; do
+  quo_n=$((quo_n+1))
+  jq -n --arg c "$probe" '{tool_input:{command:$c}}' | bash "$GUARD" >/dev/null 2>&1
+  if [ $? -ne 2 ]; then
+    echo "FAIL  intra-token quoting survived the fast path: $probe"
+    echo "      the shell reassembles this into a manager name; the filter must hand it over."
+    quo=1
+  fi
+done
+
 echo
 echo "checked $n vocabulary tokens against the live fast path"
 echo "fast path still skips $skipped/5 ordinary commands"
 echo "encoded-manager probes reaching the parser: $((enc_n - enc*enc_n))/$enc_n"
-if [ "$fail" -eq 0 ] && [ "$skipped" -gt 0 ] && [ "$enc" -eq 0 ]; then
+echo "intra-token-quoted probes reaching the parser: $((quo_n - quo*quo_n))/$quo_n"
+if [ "$fail" -eq 0 ] && [ "$skipped" -gt 0 ] && [ "$enc" -eq 0 ] && [ "$quo" -eq 0 ]; then
   echo "FASTPATH OK"
   exit 0
 fi

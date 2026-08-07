@@ -31,9 +31,12 @@
  *   NOTE\t<info>             logged only, never blocks
  * No output = allow.
  *
- * Exit codes: 0 = processed. 1 = internal error -> hook treats as ALLOW (fail-open on
- * ambiguity, so this never wedges unrelated Bash calls; the static deny-list in
- * settings.json is the backstop).
+ * Exit codes: 0 = processed. 1 = the run did not complete (bad arguments, or an internal
+ * error). Non-zero still fails OPEN — this must never wedge unrelated Bash calls, and the
+ * static deny-list in settings.json is the backstop — but it is no longer SILENT: any
+ * verdict already determined is flushed to stdout before exiting, a NOTE records that the
+ * run was cut short, and the guard logs the non-zero exit. See the run block at the foot
+ * of this file for why. [SD-17]
  *
  * Privacy: prints package names, versions and advisory IDs only. Never registry
  * payloads, tokens, env values, or file contents.
@@ -801,9 +804,26 @@ function analyzeStage(stage, ctx) {
     // anywhere in the args — same command-position rule as everywhere else. Value-taking
     // flags are matched on their LAST letter so the clustered `-dmS <name>` consumes its
     // argument just as `-dm -S <name>` does.
-    const VAL = head === 'screen' ? /[SstcehpT]$/ : /[sntecxyfF]$/;
-    let k = 0, hops = 0, sawSub = false;
-    while (k < argsC.length && hops++ < 12) {
+    // Value-taking flags, matched on their LAST letter so a clustered `-dmS <name>`
+    // consumes its argument just as `-dm -S <name>` does. tmux's socket selectors `-L`
+    // and `-S` were missing, so `tmux -L sock -S /tmp/s new-session … npm install evil`
+    // walked onto the socket PATH, took it for the subcommand, and analysed a fragment
+    // headed by `/tmp/s`. Enumerating flags buys a round rather than closure, exactly as
+    // the runner list does — the guard below is what keeps the next gap loud. [RT6]
+    const VAL = head === 'screen' ? /[SstcehpT]$/ : /[sntecxyfFLS]$/;
+    // `k` strictly increases every iteration, so the walk terminates on its own; the cap
+    // is a backstop against a future edit that stops advancing it, not a real bound. It
+    // used to be a flat 12, which a perfectly ordinary long flag list overran — and the
+    // overrun was SILENT: the walk abandoned with the cursor still on a flag, recursed
+    // into a fragment with no manager in head position, matched nothing, and returned.
+    // Nothing blocked, nothing logged. Round 5 removed exactly this shape from the
+    // depth-8 recursion boundary a few dozen lines below, on the reasoning that a
+    // boundary which stops silently IS a fail-open. Same reasoning here: size the cap to
+    // the input so real commands always complete, and if it is ever hit, say so. [RT6]
+    const HOP_CAP = argsC.length + 4;
+    let k = 0, hops = 0, sawSub = false, exhausted = false;
+    while (k < argsC.length) {
+      if (hops++ >= HOP_CAP) { exhausted = true; break; }
       if (argsC[k].startsWith('-')) {
         const f = argsC[k]; k++;
         if (VAL.test(f) && k < argsC.length && !argsC[k].startsWith('-')) k++;
@@ -812,8 +832,23 @@ function analyzeStage(stage, ctx) {
       // tmux's first bare word is its SUBCOMMAND (`new-session`, `split-window`, …), and
       // global flags may precede it (`tmux -f conf new-session -d <cmd>`). screen has no
       // subcommand — its first bare word is already the command.
-      if (head === 'tmux' && !sawSub) { sawSub = true; k++; continue; }
+      if (head === 'tmux' && !sawSub) {
+        // A tmux subcommand is a bare word like `new-session`; it never contains a `/`.
+        // If a path lands here it is an unconsumed value for a flag this table does not
+        // know, and taking it for the subcommand would silently shift the whole walk.
+        // Say so instead of guessing — the same reasoning as the cap above. (The COMMAND
+        // position may legitimately be a path, so this test belongs only here.)
+        if (argsC[k].includes('/')) { exhausted = true; break; }
+        sawSub = true; k++; continue;
+      }
       break;
+    }
+    // Stopping mid-flags means the command position was never resolved, so whatever
+    // follows was never examined. That is "could not be shown to be free of an install",
+    // which is a block, not a shrug.
+    if (exhausted || (k < argsC.length && argsC[k].startsWith('-'))) {
+      block(`this ${head} command's options could not be parsed far enough to find the command it runs, so it cannot be shown to be free of an install. Run the inner command directly, or split it into a separate statement.`);
+      return;
     }
     if (k < argsC.length) analyzeCommand(`${routed ? 'sfw ' : ''}${argsC.slice(k).join(' ')}`, ctx.depth + 1, { upstreamFetch: false });
     return;
@@ -894,9 +929,11 @@ function analyzeStage(stage, ctx) {
       // `cat payload | bash` blocked while `bash < <(cat payload)` — identical
       // semantics — did not.
       if (readsStdinRedirect && redirectSubs.length) {
-        if (redirectSubs.some((id) => subHeadIsFetcher(id))) block(MSG.rce);
-        else block(MSG.pipeExec);
-        return;
+        if (redirectSubs.some((id) => subHeadIsFetcher(id))) { block(MSG.rce); return; }
+        // A local generator emitting shell configuration is the documented way these
+        // tools are used; anything else feeding an interpreter's stdin is unreviewed
+        // generated code and still blocks. [RT6]
+        if (!redirectSubs.every((id) => subIsLocalGenerator(id))) { block(MSG.pipeExec); return; }
       }
       if ((ctx.upstreamHeads || []).length) {
         // When the producer is a literal (`echo 'npm install evil' | bash`) the text is
@@ -1240,18 +1277,18 @@ function analyzeShellCarriers(cmd, depth) {
   };
   let m;
 
-  const fnParen = /(?:^|[;&|]\s*)(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*\{([\s\S]*?)\}/g;
+  const fnParen = /(?:^|[;&|\n]\s*)(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*\{([\s\S]*?)\}/g;
   while ((m = fnParen.exec(cmd))) run(m[2], m[1]);
 
-  const fnWord = /(?:^|[;&|]\s*)function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([\s\S]*?)\}/g;
+  const fnWord = /(?:^|[;&|\n]\s*)function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([\s\S]*?)\}/g;
   while ((m = fnWord.exec(cmd))) run(m[2], m[1]);
 
-  const alias = /(?:^|[;&|]\s*)alias\s+([A-Za-z_][A-Za-z0-9_-]*)=(['"])([\s\S]*?)\2/g;
+  const alias = /(?:^|[;&|\n]\s*)alias\s+([A-Za-z_][A-Za-z0-9_-]*)=(['"])([\s\S]*?)\2/g;
   while ((m = alias.exec(cmd))) run(m[3], m[1]);
 
   // A trap handler fires on its signal (EXIT and DEBUG fire unconditionally), so it is
   // live code, not a definition awaiting invocation.
-  const trap = /(?:^|[;&|]\s*)trap\s+(['"])([\s\S]*?)\1/g;
+  const trap = /(?:^|[;&|\n]\s*)trap\s+(['"])([\s\S]*?)\1/g;
   while ((m = trap.exec(cmd))) run(m[2], null);
 
   // `c='npm install x'; $c` — only when the variable is dereferenced in COMMAND
@@ -1264,17 +1301,61 @@ function analyzeShellCarriers(cmd, depth) {
   //     any leading word hid the assignment completely.
   //   - `$'…'` ANSI-C quoting, which is not a plain quote and so never matched.
   //   - `eval $x`, where the dereference is not itself at a statement boundary.
-  const DECL = '(?:(?:export|declare|readonly|typeset|local|eval)\\s+)*';
-  const assign = new RegExp(`(?:^|[;&|]\\s*)${DECL}([A-Za-z_][A-Za-z0-9_]*)=(\\$?)(['"])([\\s\\S]*?)\\3`, 'g');
-  while ((m = assign.exec(cmd))) {
-    const name = m[1];
-    const ansiC = m[2] === '$';
-    let val = m[4];
-    if (!val || !val.trim()) continue;
+  // A declaration keyword may carry FLAGS before the name — `declare -x c=…`,
+  // `readonly -a c=…`, `export -- c=…`. The old pattern matched the keyword bare, so a
+  // single flag hid the whole assignment. [RT6]
+  const DECL = '(?:(?:export|declare|readonly|typeset|local|eval)\\s+(?:-{1,2}[A-Za-z]*\\s+)*)*';
+  // A NEWLINE separates statements exactly as `;` does, and a multi-line string is the
+  // ordinary shape of a Bash tool call — but the anchor class was [;&|] and omitted \n,
+  // so an assignment and its dereference on separate lines never both matched. [RT6]
+  const SEP = '(?:^|[;&|\\n]\\s*)';
+
+  // Expand a reference where it STANDS rather than only judging the value on its own.
+  // `c=npm; $c install evil` splits the manager name from its subcommand, so the value
+  // alone (`npm`) is not an install and analysing it finds nothing — it only becomes one
+  // once the shell puts it back in command position. Substituting and re-analysing is
+  // what the shell actually does, and the command-position rule still applies afterwards,
+  // so `MSG='npm install docs'; echo $MSG` expands to `echo npm install docs` and stays
+  // allowed. [RT6]
+  const refOf = (name) => new RegExp(`\\$\\{${name}\\}|\\$${name}(?![A-Za-z0-9_])`, 'g');
+  const assignments = [];
+
+  const expandInto = (name, val) => {
+    const expanded = cmd.replace(refOf(name), val);
+    if (expanded !== cmd) analyzeCommand(expanded, depth + 1, { upstreamFetch: false });
+  };
+
+  const useAssignment = (name, val, ansiC) => {
+    if (!val || !val.trim()) return;
     // $'…' processes escapes; \x69 -> i is enough to spell a subcommand.
     if (ansiC) val = decodeAnsiC(val);
-    const deref = new RegExp(`(?:^|[;&|]\\s*)(?:eval\\s+)?\\$\\{?!?${name}\\b`);
+    const deref = new RegExp(`${SEP}(?:eval\\s+)?\\$\\{?!?${name}\\b`);
     if (deref.test(cmd)) analyzeCommand(val, depth + 1, { upstreamFetch: false });
+    // Runs whether or not the dereference sits at a statement boundary, because the
+    // whole point of the split-token form is that it does not.
+    expandInto(name, val);
+    assignments.push({ name, val });
+  };
+
+  const assign = new RegExp(`${SEP}${DECL}([A-Za-z_][A-Za-z0-9_]*)=(\\$?)(['"])([\\s\\S]*?)\\3`, 'g');
+  while ((m = assign.exec(cmd))) useAssignment(m[1], m[4], m[2] === '$');
+
+  // An UNQUOTED value needs no quoting to defeat the scan above, and splitting a manager
+  // name from its subcommand never needs any: `c=npm; $c install evil`. Restricted to a
+  // single bare word — anything containing whitespace had to be quoted to survive the
+  // shell, so it was already covered. [RT6]
+  const assignBare = new RegExp(`${SEP}${DECL}([A-Za-z_][A-Za-z0-9_]*)=([^\\s;&|()'"\`$]+)`, 'g');
+  while ((m = assignBare.exec(cmd))) useAssignment(m[1], m[2], false);
+
+  // One variable at a time is not enough once the command is split across TWO of them:
+  // `c=npm; s=install; $c $s evil` leaves a non-install subcommand behind whichever
+  // single reference is expanded, so each pass on its own sees nothing. Expanding them
+  // all together is what the shell does. Only worth doing when there is more than one,
+  // since the single case is already covered above. [RT6]
+  if (assignments.length > 1) {
+    let all = cmd;
+    for (const { name, val } of assignments) all = all.replace(refOf(name), val);
+    if (all !== cmd) analyzeCommand(all, depth + 1, { upstreamFetch: false });
   }
 }
 
@@ -1289,6 +1370,77 @@ function decodeAnsiC(s) {
     .replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\r/g, '\r')
     .replace(/\\e/g, '\x1b').replace(/\\\\/g, '\\')
     .replace(/\\(['"?])/g, '$1');
+}
+
+// Programs whose entire job is to PRINT shell configuration on stdout for the shell to
+// evaluate. `eval "$(rbenv init -)"`, `eval "$(direnv hook bash)"`, `source <(kubectl
+// completion bash)` — these are not clever, they are the usage printed in those tools'
+// own READMEs and sitting in millions of dotfiles. Blocking them is not a defensible
+// trade: the guard refuses a routine idiom, the developer switches the guard off, and
+// then none of the must-block cases matter. Same reasoning that killed the
+// treat-every-string-argument-as-code prototype at 34 false positives. [RT6]
+//
+// Deliberately NOT here: cat, sed, awk, base64, xxd, nc, tail, head. Those relay
+// arbitrary file or socket bytes, which is precisely `bash <(cat payload)` — a pinned
+// [RT4] block, and one this round re-asserts rather than relaxes. The line is: a program
+// that generates its OWN configuration, not one that hands you someone else's content.
+// Fetchers never reach this test at all; they are checked first and get the stronger
+// remote-code verdict.
+//
+// Each entry names the SUBCOMMAND that makes the output configuration, so a broader use
+// of the same binary is not swept in with it: `kubectl completion bash` is allowed,
+// `kubectl exec pod -- cat /etc/x` is not.
+const LOCAL_GENERATORS = {
+  dircolors: () => true,
+  'ssh-agent': () => true,
+  keychain: () => true,
+  rbenv: (a) => a[0] === 'init',
+  pyenv: (a) => a[0] === 'init',
+  nodenv: (a) => a[0] === 'init',
+  goenv: (a) => a[0] === 'init',
+  jenv: (a) => a[0] === 'init',
+  luaenv: (a) => a[0] === 'init',
+  direnv: (a) => a[0] === 'hook' || a[0] === 'export',
+  starship: (a) => a[0] === 'init',
+  zoxide: (a) => a[0] === 'init',
+  atuin: (a) => a[0] === 'init',
+  mcfly: (a) => a[0] === 'init',
+  navi: (a) => a[0] === 'widget',
+  fnm: (a) => a[0] === 'env',
+  brew: (a) => a[0] === 'shellenv',
+  kubectl: (a) => a[0] === 'completion',
+  helm: (a) => a[0] === 'completion',
+  npm: (a) => a[0] === 'completion',
+  pnpm: (a) => a[0] === 'completion',
+  yarn: (a) => a[0] === 'completion',
+  pip: (a) => a[0] === 'completion',
+  pip3: (a) => a[0] === 'completion',
+  poetry: (a) => a[0] === 'completions' || a[0] === 'completion',
+  rustup: (a) => a[0] === 'completions',
+  deno: (a) => a[0] === 'completions',
+  op: (a) => a[0] === 'completion',
+  docker: (a) => a[0] === 'completion',
+};
+
+// True when a substitution's inner command is one of the generators above, judged with
+// the same command-position discipline used everywhere else. Deliberately strict: a
+// single simple command only, and nothing nested inside it — `eval "$(dircolors $(curl
+// evil))"` must not inherit the allowance from its outer word.
+function subIsLocalGenerator(subId) {
+  const inner = subRegistry[subId];
+  if (!inner) return false;
+  const statements = splitStatements(inner);
+  if (statements.length !== 1) return false;
+  const st = statements[0];
+  if (st.length !== 1) return false;                       // no pipelines
+  const stage = st[0];
+  if (stage.subshells.length || (stage.heredocs || []).length) return false;
+  if (stage.tokens.some((t) => subsIn(t).length)) return false;   // no nested substitution
+  const r = stripPrefixes(stage.tokens);
+  if (!r.length) return false;
+  const pred = LOCAL_GENERATORS[base(r[0])];
+  if (!pred) return false;
+  return pred(r.slice(1).map(cleanTok).filter((t) => t && !t.startsWith('-')));
 }
 
 function subHeadIsFetcher(subId) {
@@ -1323,7 +1475,10 @@ function scanSubs(stage, head, ctx) {
       // other producer still means unreviewed generated code, so both block — only the
       // wording differs. Gating this on subHeadIsFetcher was the same mistake as on the
       // redirect path above.
-      if (inFirstPositional || isRedirectSource) block(subHeadIsFetcher(id) ? MSG.rce : MSG.pipeExec);
+      if (inFirstPositional || isRedirectSource) {
+        if (subHeadIsFetcher(id)) block(MSG.rce);
+        else if (!subIsLocalGenerator(id)) block(MSG.pipeExec);
+      }
     }
   }
   for (const id of redirectSubs) {
@@ -1504,12 +1659,32 @@ function pool(items, limit, worker) {
   });
 }
 
+// The registry's answer must be a MAP of version -> ISO date. Everything downstream
+// (`newestAged`, the judge selection, the OSV query list) reads it that way, and every one
+// of those readers degrades to SILENCE rather than to an error when handed a different
+// shape — which is the worst possible failure mode for a check that is supposed to block.
+//
+// npm 12 made that concrete: `npm view --json` now ALWAYS returns an array, where npm <=11
+// returned a bare object for a single package. An array satisfies `typeof === 'object'`, so
+// the old guard accepted it, `Object.entries` then walked array indices instead of version
+// keys, `judge` resolved to null, and the spec returned before ever reaching the OSV batch.
+// Result: a routine `npm install -g npm@12` on the host machine silently switched off BOTH
+// the release-age floor and the known-malware check, with no block, no note and no log line.
+// No attacker, no unusual command — just a version bump. Hence: unwrap the single-element
+// array form, and treat any shape that is not a usable map as a FAILED lookup, so it routes
+// to the existing "registry lookup failed" note instead of vanishing. [SD-18]
+const isUsableTimes = (t) => !!t
+  && typeof t === 'object'
+  && !Array.isArray(t)
+  && Object.keys(t).some((k) => k !== 'modified' && k !== 'created');
+
 async function fetchTimes(name) {
   const o = await execFileAsync('npm', ['view', name, 'time', '--json'], Math.min(15000, budgetLeft()));
   if (!o) return null;
   try {
-    const times = JSON.parse(o);
-    return times && typeof times === 'object' ? times : null;
+    let times = JSON.parse(o);
+    if (Array.isArray(times)) times = times.length === 1 ? times[0] : null;
+    return isUsableTimes(times) ? times : null;
   } catch { return null; }
 }
 const isStable = (v) => /^\d+\.\d+\.\d+$/.test(v);
@@ -1620,7 +1795,15 @@ async function checkPackages(specs) {
       }
       judge = newest;
     }
-    if (!judge || !times[judge]) return;
+    // Sibling of the shape guard in fetchTimes: the lookup succeeded and the map is
+    // usable, but no STABLE version could be picked to judge (prerelease-only packages
+    // reach this). Returning silently here skipped the age floor and dropped the spec
+    // before the OSV batch, leaving no trace at all — same silent-skip shape, different
+    // cause. Say so instead. [SD-18]
+    if (!judge || !times[judge]) {
+      note(`the registry returned no stable release date to judge for "${name}" — the release-age and known-malware checks were SKIPPED for it. Typosquat screening still applied. Treat this install as unverified.`);
+      return;
+    }
 
     let target = judge, rewrite = null;
     const ageMs = Date.now() - Date.parse(times[judge]);
@@ -1681,6 +1864,7 @@ async function checkPackages(specs) {
 // The package checks are async (concurrent lookups under a budget), so the run block is
 // too. Everything before them is pure parsing and stays synchronous.
 (async () => {
+  let internalError = false;
   try {
     analyzeCommand(rawCmd, 0, {});
     // Shell-native carriers are scanned over the WHOLE command rather than per stage: a
@@ -1689,8 +1873,22 @@ async function checkPackages(specs) {
     analyzeShellCarriers(rawCmd, 0);
     if (!out.some((l) => l.startsWith('BLOCK'))) await checkPackages(npmSpecs);
   } catch {
-    process.exit(1);                               // fail-open on internal error
+    // Failing OPEN on an internal error is deliberate and stays: wedging every Bash call
+    // on a checker bug is the worse failure, and the static deny-list in settings.json is
+    // the backstop. Two things about it did NOT stay.
+    //
+    // First, `out` was written only AFTER this block, so a throw arriving after the parser
+    // had already determined a BLOCK discarded that verdict too — the command ran on the
+    // strength of an unrelated later crash. A verdict the parser genuinely reached is not
+    // made less true by a subsequent failure, so flush what is already decided.
+    //
+    // Second, the fail-open was silent and therefore indistinguishable from "looked and
+    // found nothing" — no output, and no output is the hook's allow contract. That is
+    // exactly the shape the depth-8 boundary was changed away from in round 5, and the
+    // last place in this file where it survived. Say that something broke. [SD-17]
+    internalError = true;
+    note('the guard hit an internal error and did NOT finish analyzing this command. Any verdict above still stands; anything not reported was never reached, so treat this command as unverified rather than approved. If this repeats, the guard is broken and needs a human — do not work around it.');
   }
   if (out.length) process.stdout.write(out.join('\n') + '\n');
-  process.exit(0);
+  process.exit(internalError ? 1 : 0);
 })();
