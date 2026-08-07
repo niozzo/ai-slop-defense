@@ -24,7 +24,11 @@ CHECK_ONLY=0
 # managed layer; main-branch-guard.sh is deliberately user-level only -- see README
 # "The main-branch guard" for why.
 HOOK_FILES="safe-install-guard.sh safe-install-check.js safe-install-popular-packages.json safe-install-typosquat-allow.json sfw-aliases.zsh main-branch-guard.sh"
-TEST_FILES="runner.sh runner-multiline.sh meta-test.sh probe.sh check-managed-parity.sh check-fastpath-vocabulary.sh cases-multiline.txt main-branch-guard-cases.sh"
+# Hand-maintained, and it has a twin in tests/check-managed-parity.sh that must carry the
+# SAME list. A test added to one and not the other is deployed-but-unchecked or
+# checked-but-undeployed, and neither says so loudly. Add new tests to BOTH in the same
+# commit. (Booked as SD-20: this pair should be derived from the directory instead.)
+TEST_FILES="runner.sh runner-multiline.sh meta-test.sh probe.sh check-managed-parity.sh check-fastpath-vocabulary.sh check-npm-view-shape.sh check-internal-error.sh cases-multiline.txt main-branch-guard-cases.sh"
 DOC_TO_HOOKS="COMPUTER-LEVEL-INSTALL.md VERIFICATION-PROMPT.md"
 
 drift=0
