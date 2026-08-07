@@ -80,6 +80,19 @@ concurrently under a time budget held below the hook's timeout, because a hook t
 overruns its timeout is killed and the tool call proceeds *as if no hook existed* — so
 anything the budget cannot cover is reported and blocked rather than quietly allowed.
 
+**Where it fails closed, and where it does not.** That budget behaviour is one branch of
+three, and it is worth stating the other two plainly rather than letting "fail-closed"
+generalize. Where the parser *knows* it gave up, it blocks: past 8 levels of nesting, and
+on budget exhaustion. Where the parser *does not know* it gave up, it allows: a head word
+it has no handler for falls through to the end of stage analysis and produces no output,
+and no output is the allow contract. That second branch is the same thing limit #2
+records below — it is architectural, since blocking every unknown head word would block
+every command — and it was measured on 2026-08-06 rather than assumed: `volta run`,
+`mise exec`, `op run`, `doppler run`, `direnv exec` and `dotenv -e … --` each pass an
+unrouted install of a distance-1 typosquat straight through. The third branch is an
+internal error, which exits fail-open and silently; that one is a real defect rather than
+a trade-off, and it is booked as SD-17.
+
 The detector is a **parser, not a pattern match**. It lexes the command the way a shell
 would, splits it into statements and pipeline stages, unwraps the things that run other
 commands (`bash -c`, `ssh`, subshells, `$(…)`, `trap`, shell functions, `alias`,
@@ -166,7 +179,9 @@ was examined and stands, and re-opening it needs a new threat, not another revie
   current, and a hallucinated core name simply errors. Third-party taps: **backlog SD-12**
   — arbitrary Ruby with user privileges, a real 2026 incident (Trivy's compromised tap),
   and Homebrew ≥6 closes it with tap trust, so this is a version check rather than guard
-  code. Installs the parser can already see wrapped in `docker run`/`exec`: **backlog
+  code. Checked 2026-08-06: this machine runs 5.1.6 against a current 6.0.15, with two
+  third-party taps already installed, so tap trust is **not** active and the exposure is
+  live rather than theoretical. Installs the parser can already see wrapped in `docker run`/`exec`: **backlog
   SD-15**. Installs genuinely inside a container or a Dockerfile: **accepted** — `sfw`
   cannot reach them, and the blast radius stays in the container unless bind mounts widen
   it.

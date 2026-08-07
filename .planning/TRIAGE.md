@@ -4,7 +4,7 @@ Deferred work for this repo. Every item carries a **trigger**: the thing that ha
 before it is worth doing. An item with no fired trigger is not a todo, it is a breadcrumb —
 the point is that the trade-off gets reconsidered on evidence rather than on mood.
 
-Items use the **`SD-xx`** namespace. **New items allocate from `next_id: SD-17`** — bump it
+Items use the **`SD-xx`** namespace. **New items allocate from `next_id: SD-18`** — bump it
 here rather than eyeballing the highest ID.
 
 ---
@@ -105,6 +105,100 @@ bounded four-point delta with the PEP 503 FP trap named).
 | SD-14 | **Runner-drift audit + argv-passthrough wrapper class.** The enumerated runner list already covers every common macOS argv-executor (verified against source and [RT] cases). The careless-reachable remainder is one coherent class: fixed-position toolchain and secret-injector wrappers (`volta run`, `mise exec`, `asdf exec`, `op run --`, `doppler run --`, `dotenv -e … --`, `direnv exec`, `fd -x`) that agents reach for only when a repo's convention mandates them; none is in use on this machine today. Fix direction: (1) a small offline audit script over Claude Code transcripts (`~/.claude/projects/*/*.jsonl`) flagging Bash commands where a manager+install token sits behind an unknown head word — the guard log structurally cannot show this (`safe-install-guard.sh:134-137` records only NOTE/BLOCK, so an allowed unknown-runner install leaves no trace); (2) when the audit fires, add the named wrapper via the cheap `nvm`-handler pattern (`safe-install-check.js:837-845`), never via blanket string-scanning (the 34/210-FP measurement stands). | limits audit (README limit #2) | could | The drift audit surfaces a wrapped install in real transcripts, OR this machine adopts one of the named tools (volta/mise/op/doppler/direnv pin appears in a worked-on repo) | Keeps "buys a round, not closure" accepted while replacing "notice the next runner by luck" with a cheap instrument. The wrapper class is the FP-free kind of unwrap (fixed argv position, per the code's own runner-branch rationale), so paying it on evidence is cheap; paying it pre-emptively for tools absent from the machine is exactly the breadcrumb-not-todo case this file's header describes. |
 | SD-15 | **Unwrap docker/podman `run`/`exec` inline commands — name checks only, routing waived.** `docker run … sh -c "npm install <squat>"` / `docker exec api npm install <squat>` carry the install string in the Bash call itself, but the parser hard-returns on `head === 'docker'` before any unwrapping (`safe-install-check.js:951-952`) — while it *does* unwrap `ssh host "npm install x"` (`js:934-940`), where `sfw` is equally unreachable. Fix direction: unwrap the trailing command after image/container/service (fixed position, the same property that justified the enumerated runner list) and run typosquat/age/OSV on named specs only, **suppressing the routing requirement** since `sfw` cannot run in-container. `docker compose run web npm ci` names no packages, so the pinned ALLOW case (`tests/runner.sh:266`) and routine compose flows are untouched; a mis-parsed position yields silence, not a block. | limits audit (README limit #7; ssh precedent in own parser) | could | First guard-log or transcript evidence of an agent wrapping an install in docker/podman after a block, OR with the next parser change | The accepted rationale ("risk stays inside the container") understates bind-mount reality — `-v $PWD:/app` hands a malicious postinstall the host source tree — but the careless-agent retry-into-docker shape is undocumented so far, so this earns could, not should. Devcontainer `postCreateCommand` and Dockerfile `RUN` installs live in files, not the command string — those remain accepted and belong to SD-06, not the parser. |
 | SD-16 | **Test-suite hygiene from the limits audit.** Two verbatim-duplicated ALLOW cases inflate the pass count by two (`jq '{name: .name}' package.json` at `tests/runner.sh:370` and `:458`; ``curl … \| jq .`` at `:270` and `:459` — verify line numbers at fix time). `podman`/`colima` are in the fast-path vocabulary with zero end-to-end cases. | limits audit (incidental findings) | could | Next time `tests/runner.sh` opens | Pure hygiene: duplicates overstate coverage; vocabulary entries with no pinned case are the exact drift shape `check-fastpath-vocabulary.sh` exists to prevent, one layer up. |
+
+---
+
+## Resolved 2026-08-06 — the three "Now"-triggered items
+
+SD-05, SD-07 and SD-12 were the only items whose trigger read **Now**: two configuration
+checks and one read of existing code. All three are answered below with measurements
+rather than assumptions. **Two of the three did not confirm the hoped-for answer**, which
+is the point of having run them.
+
+### SD-05 — RESOLVED: the default on an unmodelled shape is ALLOW, not block
+
+dcg's posture (unknown AST node ⇒ prompt rather than pass through) is **not** what this
+checker does. The posture is three-way, and only the first branch is fail-closed:
+
+1. **Fail-CLOSED where the parser knows it gave up.** Recursion past 8 levels blocks
+   (`safe-install-check.js:1356`), and budget exhaustion blocks as unverified (`:1671`).
+   Verified: a 9-deep `$( … )` nest around an install returns BLOCK.
+2. **Fail-OPEN, silently, where the parser does not know it gave up.** An unrecognized
+   head word falls through every branch of `analyzeStage` to the closing
+   `scanSubs(stage, head, ctx)` (`:1152`) and returns with no output — and no output is
+   the guard's allow contract (`safe-install-guard.sh:120`). Verified against the exact
+   wrapper class SD-14 enumerates: `volta run`, `mise exec --`, `op run --`,
+   `doppler run --`, `direnv exec .` and `dotenv -e .env --` each ALLOW an **unrouted**
+   install of a distance-1 typosquat (`expresss`). This is architectural, not a defect —
+   blocking every unknown head would block every command — and it is already documented
+   limit #2. It is recorded here because it is the literal answer to the question SD-05
+   asked.
+3. **Fail-OPEN, silently, on internal error.** `catch { process.exit(1) }`
+   (`:1691-1693`); the guard discards both the exit code and stderr and reads empty
+   stdout as allow (`safe-install-guard.sh:119-120`). Because `out` is written only
+   *after* the try block (`:1694`), **a throw raised after a BLOCK has already been
+   determined discards that BLOCK.** Demonstrated on a patched scratchpad copy: the same
+   `npm install left-pad` that emits a routing BLOCK and exits 0 emits nothing and exits
+   1 once a post-parse throw is injected — allowed, with no line in the guard log.
+
+**Good news measured alongside it:** malformed input does *not* crash the lexer. An
+unterminated single quote, an unbalanced `$( ( (` and a truncated `$'\x69` all still
+BLOCK, so branch 3 is a latent code-path property rather than a bypass reachable by
+feeding the parser garbage. No reachable throw is known — that is stated as an absence of
+evidence, not evidence of absence.
+
+Branch 1 is what the README already documents. Branch 2 is limit #2, unchanged. Branch 3
+is new, and it is the RT5 lesson recurring: depth-past-8 was changed *from* a silent
+return *to* a block precisely because a silent fail-open with no log trace is the worst
+shape a security control can take. The internal-error path still has that exact shape.
+Hence SD-17.
+
+| ID | Item | Source | Severity | Trigger | Rationale |
+|----|------|--------|----------|---------|-----------|
+| SD-17 | **Make the internal-error path non-silent, and stop it discarding determined verdicts.** Two independent one-line-class fixes in `safe-install-check.js`'s run block (`:1683-1696`): (1) **flush before exiting** — write whatever `out` already holds before `process.exit(1)`, so a throw that arrives after the parser has decided cannot un-decide it; a BLOCK the parser genuinely reached is not made less true by a later unrelated failure. (2) **leave a trace** — emit a NOTE (never a BLOCK) recording that an internal error occurred, so the fail-open lands in `safe-install-guard.log` instead of being indistinguishable from "nothing found". Keep the fail-open itself: wedging every Bash call on a checker bug is the worse failure, and that trade-off is unchanged. Optionally have `safe-install-guard.sh` log a non-zero checker exit (`:119` discards it today, along with stderr via `2>/dev/null`). Test suite pins neither behaviour; landing this adds the cases. | SD-05 investigation 2026-08-06 (dcg fail-closed comparison) | should | Next `safe-install-check.js` change — joins the SD-01/SD-02/SD-10/SD-11/SD-13 batch | Cheapest item in the file and the only one that makes an *existing* verdict more durable rather than adding a new check. The repo's own history is the argument: every round-5 finding was the shape "the guard was silently not running", and this is the last place that shape survives by construction. A NOTE cannot produce a switch-off event — the false-positive design value is about blocked commands, not log lines. |
+
+### SD-07 — VERIFIED: neither vendor default is active on this machine
+
+| Manager | This machine | Latest published | Verdict |
+|---|---|---|---|
+| npm | **10.9.3** | **12.0.2** | v12's install-scripts-off default is **not** in effect |
+| pnpm | **not installed** | 11.20.0 | N/A — nothing to inherit |
+
+`npm config get ignore-scripts` returns **false**, so a `postinstall` still runs as you
+with your keys — the README's stated worst case. The user config is `~/.npmrc`, and the
+value is npm's built-in default rather than a local override, so nothing here is fighting
+the upgrade.
+
+Two routes, and they are **not** equivalent in cost:
+
+- **`npm install -g npm@12`** — inherits the vendor default wholesale. The "zero
+  maintenance cost" framing in the original item holds for this route.
+- **`ignore-scripts=true` in `~/.npmrc`** — gets the single most valuable half of v12's
+  behaviour today, without a major-version bump. **But this is not free**, and the
+  original item's "zero maintenance cost" does not survive contact with it: any package
+  with a legitimate build step (native modules, `esbuild`, `sharp`, husky) silently fails
+  to build, and the failure mode is confusing rather than loud. Flagged rather than
+  recommended.
+
+Both are machine-level changes to a running machine, so both are held for an explicit
+decision — the same posture `install.sh` takes when it prints the enforcement steps
+instead of performing them.
+
+### SD-12 — VERIFIED: tap trust is not active, and there are two live third-party taps
+
+Homebrew **5.1.6** on this machine; latest release **6.0.15**, so the ≥6.0.0 tap-trust
+default the item depends on does exist and is not a phantom. The exposure is concrete
+rather than hypothetical — `brew tap` lists two non-core taps already installed:
+
+```
+supabase/tap
+surrealdb/tap
+```
+
+Each is arbitrary Ruby executed with user privileges, which is exactly the shape the
+March 2026 Trivy tap compromise exploited. Upgrading brew is held for the same explicit
+decision as SD-07: a 5.x → 6.x major bump on a working machine is not a change to make as
+a side effect of a backlog sweep.
 
 ---
 
